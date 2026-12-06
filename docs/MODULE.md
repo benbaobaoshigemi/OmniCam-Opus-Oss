@@ -8,12 +8,12 @@ Find X9 Ultra（PMA110，相机 7.006.103）上各项功能的原理与涉及文
 
 1. 开关 `feature_is_support_color_palette` 要求 `ro.product.first_api_level >= 37`，本机是 36，其余条件（相机 `com.oplus.feature.color.palette.support`、IPU 调色盘、Find 系列、工程保存）都满足。钩子 `palette/GalleryColorPalette` 只把这一个开关答为真。
 2. 调色盘模式经 `CombineLutProcessUnitSDK`、`PaletteColorTable` 出图，系统的 `com.oplus.camera.unit.sdk.jar` 自带这两个类；`GalleryColorPalette.hookSdkLoader` 把钩子挂在相册加载的这个共享库加载器上，不替换加载器。
-3. 出图路径：相册给 SDK 的是 GL 纹理，SDK 走系统 APS 的纹理入口（`input_texture`／`output_texture`），引擎经 `libBasicTonePhoto.so` 路由到 X10 后端（相册传 CamMode 6）。路由库源码是 `tools/basictone_router/router.c`：拍照（6）、人像（8）且请求带调色盘时走 `libBasicTonePhotoX10.so`（Find X10 原库），其余走 `libBasicTonePhotoX9.so`（本机原库）。调色表来自 `payload/x10_basictone/palette`。
+3. 出图路径：相册给 SDK 的是 GL 纹理，SDK 走系统 APS 的纹理入口（`input_texture`／`output_texture`），引擎经 `libBasicTonePhoto.so` 路由到 X10 后端（相册传 CamMode 6）。路由库源码是 `tools/basictone_router/router.c`：拍照（6）、人像（8）且请求带调色盘时走 `libBasicTonePhotoX10.so`（Find X10 原库），其余走 `libBasicTonePhotoX9.so`（本机原库）。调色表来自 `system/odm/etc/camera/basictone/palette`。
 4. 大师成片的调色盘：大师成片的 `filter.info` 为版本 4，`capture.mode` 为 master。`palette/GalleryPaletteScope` 让大师成片、调色盘拍摄的照片和无 `filter.info` 的图进入调色盘模式；影调、饱和度、柔光没动时用相册自己的直通（`shouldPassThroughAsOriginal`），阶段不运行，主图只经滤镜阶段。阶段运行时，引擎在 `is_hdr` 下按照片的 `hdr.transform.data` 重建 HDR 再调色，而大师成片里这份数据是相机在成片最后一步已经做过的大师 HDR 变换，再用一次等于叠第二遍影调；`palette/GalleryColorPalette` 对大师成片把该数据置空，引擎按 SDR 编辑只处理基图，增益图由相册原样带过，成片仍是 UltraHDR。其他拍摄的照片保持原行为，相机的其他滤镜照片仍用原厂滤镜编辑器。
 5. 滤镜识别：相机在大师成片的 `filter.info`（偏移 28，最长 100 字节）里记应用侧的类型（`800t.bin`、`positive_normal.bin`），相册大师组里列的是大师文件（`800t_master.bin`、`positive_master.bin`），按名字找不到就丢滤镜。`GalleryPaletteScope` 钩 `FileExtendedContainer.getExtensionData("filter.info")`，对 `capture.mode` 为 master 的照片，把去掉 `_normal`／`_sdr`／`_hdr` 变体后加 `_master.bin` 的名字回给相册，只在大师组里确有同名项时才改（组内容由 `GalleryFilters` 在 SDK 初始化后记下）。
 6. 模块滤镜的调色盘：相册只对 SDK 颜色表（`PaletteColorTable.hasPalette`／`get`、`PaletteSeekbarColorTable.get`）里有的类型显示调色盘入口，这两张表是固定 Map，不含模块滤镜。`GalleryFilters` 钩这三个方法，对目录里的模块滤镜类型答“有”，并给表里 `default` 的行，面板和强度条可以绘制。
 
-相册进程需要看到 `/odm/lib64` 的叠加（`libAlgoInterface`、`libBasicTonePhoto` 的 X10 路由）。Hybrid Mount 把它创建的叠加登记到 KernelSU 的内核卸载名单，名单对档案里“卸载模块”未关的应用生效；档案只在 SukiSU 里改，`pm uninstall-system-updates` 会让 KernelSU 清除应用的档案（内核日志 `KernelSU: prune uid`）。所以 `post-mount.sh` 和 `service.sh` 用 `ksud umount remove /odm/lib64` 把这一项从名单去掉，相册和相机都不依赖档案；`/odm/etc` 下的配置绑定本来就不在名单里。其余叠加（`/system/etc`、`/product/overlay`、`/my_product/vendor`）和 4 个 ISP 绑定仍按原样卸载。`UnmountedGuard.filesMounted` 同时比对 `/odm/etc` 的配置绑定和 `/odm/lib64` 的库绑定，缺任一项时功能停用，诊断页标红。
+相册与相机进程都需要看到 `/odm/etc` 与 `/odm/lib64` 的模块文件。所有 `/odm` 配置、LUT、ISP 调校与库统一放在 `module/system/odm/`，`post-fs-data.sh` 在元模块运行前补齐动态配置与 SELinux 标签（`/odm/etc` 为 `vendor_configs_file`，`/odm/lib64/lib*.so` 为 `same_process_hal_file`，ISP 与 UI layer 为 `vendor_file`），由 NoMount（VFS 路径重定向，不在 `mountinfo` 留下挂载项）或 Hybrid Mount（OverlayFS）注入。Hybrid Mount 会把创建的叠加登记到 KernelSU 的内核卸载名单，名单对档案里“卸载模块”未关的应用生效；`pm uninstall-system-updates` 还会让 KernelSU 清除应用档案（`KernelSU: prune uid`）。所以 `post-mount.sh` 和 `service.sh` 对 `mountinfo` 中位于 `/odm` 下的叠加挂载点执行 `ksud umount remove`（NoMount 无挂载项，不触发该调用）；无元模块环境则由 `post-mount.sh` 回退为 `mount --bind`。`UnmountedGuard.filesMounted` 同时支持绑定挂载设备号判断与 VFS 重定向下的模块独有文件判断，缺任一项时功能停用，诊断页标红。
 相册的滤镜列表来自同一个 SDK 的 `FilterGroupManager`：`GalleryFilters` 在它初始化后把目录里默认开启的模块滤镜追加到普通组和大师组末尾（名称用目录标题，原厂序号不变）；导入滤镜在相机私有目录、相册读不到，不列出；LUT 不在 `/odm/etc/camera/meishe_lut`、`filters_lut` 的也不列出。
 
 ## 相册编辑理光水印
@@ -33,7 +33,7 @@ Find X9 Ultra（PMA110，相机 7.006.103）上各项功能的原理与涉及文
 POP 的光感、自然饱和度、色温、色调随拍照参数以 `KEY_MASTER_MODE_*` 送到引擎，成片要生效就必须经过 BasicTone。拍照链路里有四道门：
 
 1. 初始化名单：SDK 把 `retro_camera_mode` 映射为 `common` 拍照配置，`oplus_camera_algo_switch_config` 里 `common` 的前后置项 `aps_algo_basic_tone` 都必须为 1，引擎才注册 BasicTone。
-2. 决策规则：`SINGLE_ALGO_BASIC_TONE` 的条件要有 POP 分支（`REAR_NORMAL` 且 `retro_camera_mode`），另加前置 POP 分支（`FRONT_NORMAL` 且 `retro_camera_mode`，SDR 下前置靠它进入算法清单，其余模式要求 `ultra_hdr_enable`），并对其余使用 `common` 的后置三个模式、`AI_HIGH_PIXEL` 和前置 `FRONT_NORMAL/BOKEH/NIGHT` 加“非 POP”守卫，使它们保持原行为。文件：`payload/oplus_camera_preview_decision_config.json`（`post-fs-data.sh` 绑定到 `/odm`）与 `payload/unlock25mp/…` 同名文件（25MP 开关打开时读取）。
+2. 决策规则：`SINGLE_ALGO_BASIC_TONE` 的条件要有 POP 分支（`REAR_NORMAL` 且 `retro_camera_mode`），另加前置 POP 分支（`FRONT_NORMAL` 且 `retro_camera_mode`，SDR 下前置靠它进入算法清单，其余模式要求 `ultra_hdr_enable`），并对其余使用 `common` 的后置三个模式、`AI_HIGH_PIXEL` 和前置 `FRONT_NORMAL/BOKEH/NIGHT` 加“非 POP”守卫，使它们保持原行为。文件：`system/odm/etc/camera/config/oplus_camera_preview_decision_config.json` 与 `payload/unlock25mp/…` 同名文件（25MP 开关打开时读取）。
 3. 流水线节点：`ApsCapDecisionRearNormal25021::addCommonPipelines` 与 `ApsCapDecisionFrontNormal25021::addCommonPipelines` 只在 `ultra_hdr_enable` 为真时加入 BasicTone 节点（算法 0x4e，三个节点）。
 4. 全 0 跳过：BasicTone 预检在 POP 且四个值全 0 时直接返回；HybridRaw 交给它的是 10bit P010，跳过会把 P010 直接送去编码，主图损坏。
 
@@ -57,9 +57,9 @@ POP 在 0.6x 拍照会让 HAL（`vendor.qti.camera.provider-service`）在 `Node
 
 ## POP 鱼眼
 
-鱼眼成片的圆球外是底座：`payload/meishe_lut/fisheyelayer.rgba.bin`（864×648 的 RGBA，黑底、中央透明圆孔，取自 ROM `PND110_17.0.1.202` 的 `/odm/etc/camera/meishe_lut/`，随 `meishe_lut` 合并目录挂到 `/odm/etc/camera/meishe_lut`）。`libAlgoInterface` 在 `retro_fish_eye_enable` 为真时给美摄设 `Fish Eye Enable` 与 `Fish Eye Layer File Path`，17.0.1.200 的 `libmsnativefilter.so` 原本不认路径，圆外是纯黑。
+鱼眼成片的圆球外是底座：`system/odm/etc/camera/meishe_lut/fisheyelayer.rgba.bin`（864×648 的 RGBA，黑底、中央透明圆孔，取自 ROM `PND110_17.0.1.202` 的 `/odm/etc/camera/meishe_lut/`）。`libAlgoInterface` 在 `retro_fish_eye_enable` 为真时给美摄设 `Fish Eye Enable` 与 `Fish Eye Layer File Path`，17.0.1.200 的 `libmsnativefilter.so` 原本不认路径，圆外是纯黑。
 
-`payload/algo/libmsnativefilter.so` 是 17.0.1.200 的原库加 `tools/patch_msnativefilter.py` 的补丁，`post-mount.sh` 绑到 `/odm/lib64/libmsnativefilter.so`（标签 `same_process_hal_file`，与原库相同）。补丁动鱼眼、软焦与流光胶片（竖图、Ultra HDR 混合），其他模式与滤镜走原代码：
+`system/odm/lib64/libmsnativefilter.so` 是 17.0.1.200 的原库加 `tools/patch_msnativefilter.py` 的补丁（标签 `same_process_hal_file`，与原库相同）。补丁动鱼眼、软焦与流光胶片（竖图、Ultra HDR 混合），其他模式与滤镜走原代码：
 
 - **成片的两条路径**：基础、Inst、CCD 经 `MsRenderHardwareBuffer` → `CNvComputeRenderer` → `CompoundLut::RenderEffectYuvGps`，用一份 GL 文本着色器（`COMPOUND_YUV_FISHEYE` 变体）；预览、相机里的缩略图、流光走 18 份内嵌的 QSB 图形着色器。两处都换成 ROM 17.0.1.202 的鱼眼算法（`tools/algo/fisheye_glsl.py`、`fisheye_qsb.py`），并加了底座采样器（GL 绑定在纹理单元 13，QSB 在 12）。
 - **底座纹理**：`hook_set_string` 记下 `Fish Eye Layer File Path`；`hook_bind_base`（QSB 路线）与 `hook_yuv_prep`、`hook_yuv_bind`、`hook_yuv_uniform`（GL 路线）按 `CNvFilterResourceManager` 缓存纹理，首次用 `UploadLayerTex` 上传，管理器销毁或释放资源时清掉。GL 路线里管理器在着色器绑定处已不在寄存器，纹理按线程（`tpidr_el0`）交接。状态放在 `.bss` 末尾新增的一页（`0x10a8800`）。
@@ -79,7 +79,7 @@ POP 的流光胶片（美摄 LightFlow）在成片着色器里按横向画布摆
 
 相机里完整的移轴模式出厂关闭，引擎算法 `aps_algo_tilt_shift`、GL 预览库和 `libCaptureBokeh.so` 的 `TiltShiftBokeh` 都在，缺的是配置，四层各需一处：
 
-1. 特性标志 `com.oplus.feature.tilt.shift.photo.support`：HAL 侧写在 `payload/oplus_camera_config`（任何进程启动即可见），应用侧由 `service.sh` 写进相机 `override_config_data.xml`。
+1. 特性标志 `com.oplus.feature.tilt.shift.photo.support`：HAL 侧写在 `system/odm/etc/camera/config/oplus_camera_config`（任何进程启动即可见），应用侧由 `service.sh` 写进相机 `override_config_data.xml`。
 2. 模式列表数据库 `mode_data.db`：按特性标志建库，`service.sh` 开机检查库里有没有 `tiltShift` 行，没有就删库一次（`$MODDIR/tilt_db_reset` 标记保证一次）。不能靠抬高 `com.oplus.camera.mode.data.db.version`：HAL 里它是 Byte（最大 127），且重启后系统会在覆盖配置加载前先起相机进程，对 203 的库做“降级”重建。所以版本保持 102。
 3. 镜头支持：`camera_unit_config` 把 `tilt_shift_mode`（操作模式 8001）加进五个后置镜头的 `mode_type_list`，并按 `photo_mode` 复制 `capture_stream_number`。
 4. 界面特性：`camera_unit_feature_config.protobuf` 追加特性 `com.oplus.camera.feature.tilt.shift`，新增 `tilt_shift_mode` 条目（复制 `photo_mode`，`TiltShiftPhotoMode` 继承 `PhotoMode`），并在 `common` 与各后置镜头组追加该特性；前置不加。
@@ -88,7 +88,7 @@ POP 的流光胶片（美摄 LightFlow）在成片着色器里按横向画布摆
 
 移轴成片是 SDR，走普通 MFNR（自带移轴的机型也是这样：移轴被排出 TurboHDR 与 HybridRaw，落到 ISP 渲染的 NV12 单帧链）。`tiltShiftProcess` 只接受 `NV21` 和 `YUV_420_888`，所以 `tiltShift` 不在 `capture.hdr.cap.mode.value` 名单里。HybridRaw 在 SDR 下交出的是面向 HDR 的 10-bit P010，而 SDR 路径没有 `hdr_transform` 把它转回 SDR，成片会偏亮；MFNR 没有这个中间量。
 
-- 决策：入口 `PREREQUISITES_TILT_SHIFT_MFNR` 紧跟 `PREREQUISITES_PRIVACY_NOLINT`，条件为 `REAR_NORMAL` 且 `paramsHolder->tiltshift_open` 非 0，子链 `ALGO_MFNR`（NV12，算法清单空）。`SINGLE_ALGO_BASIC_TONE` 的移轴分支已去掉，移轴成片不过 BasicTone。四份决策配置（`payload`、`unlock25mp`、`face200m`、`face200m/unlock25mp`）都有，由 `tools/patch_tilt_mfnr.py` 写入。
+- 决策：入口 `PREREQUISITES_TILT_SHIFT_MFNR` 紧跟 `PREREQUISITES_PRIVACY_NOLINT`，条件为 `REAR_NORMAL` 且 `paramsHolder->tiltshift_open` 非 0，子链 `ALGO_MFNR`（NV12，算法清单空）。`SINGLE_ALGO_BASIC_TONE` 的移轴分支已去掉，移轴成片不过 BasicTone。四份决策配置（`system/odm/etc/camera/config`、`unlock25mp`、`face200m`、`face200m/unlock25mp`）都有，由 `tools/patch_tilt_mfnr.py` 写入。
 - 用例：这台机器的相机配置对 8 位拍照选 `sat_photo_none_yuv_case`（`PhotoMode.getSurfaceUseCase`：设备配置 `KEY_QCOM_NONE_YUV_CASE_SUPPORT` 开且未开 10 位拍照时），它没有 `capture_yuv` 流，MFNR 的 NV12 请求在 HAL 里没有链接，`OemLayer::NodeBase::ForwardDeterminConfigInfo` 中止，`vendor.qti.camera.provider-service` 崩溃。`hook/tilt/TiltShiftCapture` 钩 `PhotoMode.getSurfaceUseCase`，只对 `TiltShiftPhotoMode` 把 `sat_photo_none_yuv_case` 与 `sat_photo_none_yuv_full_size_case` 换成 `sat_photo_case` 与 `sat_photo_full_size_case`（带 `capture_yuv`，与自带移轴的机型一致）。方法由 `PhotoMode` 声明，所以钩 `PhotoMode` 并按实例类型过滤。
 - 决策文件的读取：开着「放宽 25MP」或「哈苏超清 200MP 解除人脸门禁」时，相机读的是 `files/jiege` 下的副本（`face200m.cpp` 重定向），不是 `/odm` 那份。
 
@@ -210,7 +210,7 @@ otes.md`。
 
 OG 是全幅读出的专业视频（X10 布局）。App 在 OG 下不走多摄（SAT），每颗镜头单独打开物理相机，会话 opmode 为 `0x800B`，开 HDR 或 10bit 时为 `0x830B`。开放超广、主摄、3x 长焦三颗镜头，与原厂电影模式用物理单摄跑视频的三颗相同；10x 超长焦不开 OG。
 
-- UI layer（`payload/og/camera.oemlayer.uilayer.so`，`tools/opengate/uilayer/`）：会话里有 4080×3064 或 4096×3072 视频流时，把选传感器模式用的 caps 键换成私有键 `0x800000`（保留 Dolby 位 `0x2000` 和 60fps 位 `0x0200`；30fps 下超广带单曝光位 `0x0002`，主摄、长焦带 DCG 位 `0x0040`）。只有 `post-fs-data.sh` 插入映射行成功（`merged/og_ready`）后，`post-mount.sh` 才挂载它。
+- UI layer（`payload/og/camera.oemlayer.uilayer.so`，`tools/opengate/uilayer/`）：会话里有 4080×3064 或 4096×3072 视频流时，把选传感器模式用的 caps 键换成私有键 `0x800000`（保留 Dolby 位 `0x2000` 和 60fps 位 `0x0200`；30fps 下超广带单曝光位 `0x0002`，主摄、长焦带 DCG 位 `0x0040`）。只有 `post-fs-data.sh` 插入映射行成功（`merged/og_ready`）后，才将它放入 `system/odm/lib64/` 供元模块挂载。
 - HW 配置（开机时在现行文件上插入，`payload/og/`）：
   - 私有键映射到各镜头与 4K 同读出的全幅模式：主摄 7、长焦 3；超广 30fps 走单曝光模式 2（与原厂 4K 超广一样不做两帧合成：暗处 AEC 会退到单曝光，若传感器仍是两帧模式，没用的短帧参与合成就会截黑），60fps 走 3；
   - 三颗镜头的物理单摄 `0x800B` 会话各加一行 SHDR，拿到和 4K 一样的 HDR 合成；

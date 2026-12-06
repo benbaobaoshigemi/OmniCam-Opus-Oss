@@ -17,4 +17,4 @@
 
 刷入模块并重启：刷入时模块安装包内 APK（`pm install -r -d`，结果写入模块目录的 `install.log`，签名不一致等失败不卸载已装应用），重启后相机、相册和系统框架都加载新版。同 ID 的模块原位更新。停用模块并重启即回退全部挂载。设置保存后相机下次读取即生效；快门声设置在铃声模式变化或重启相机后生效。
 
-`post-fs-data.sh` 重建资源前，先延迟卸载本模块在 `/odm/etc/` 的配置与资源绑定，再从原厂目录合并资源，支持 KSU 软重启时重复执行。`/odm/lib64` 的库挂载由 Hybrid Mount 与 `post-mount.sh` 管理。
+`system/odm/` 下的配置、LUT、ISP 调校与库由元模块（NoMount VFS 重定向或 Hybrid Mount / OverlayFS）统一注入；`post-fs-data.sh` 在元模块运行前基于现行原厂文件动态生成 `CameraHWConfiguration.config`（及 OpenGate UI layer）并补齐整个 `/odm` 树的 SELinux 标签，支持 KSU 软重启时重复执行。若环境未安装挂载 `/odm` 的元模块，`post-mount.sh` 自动回退为绑定挂载。

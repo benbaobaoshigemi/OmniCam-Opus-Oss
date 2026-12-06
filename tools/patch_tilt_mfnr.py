@@ -1,4 +1,4 @@
-"""Tilt-shift photos take the plain MFNR chain: the four decision files shipped in module/payload.
+"""Tilt-shift photos take the plain MFNR chain: the four decision files shipped in module/.
 
 The models that ship tilt-shift keep it out of the TurboHDR / HybridRaw families and let it fall to the
 plain MFNR chain (ISP-rendered NV12, no HDR-referred intermediate). Here the same is done with one
@@ -19,7 +19,7 @@ PROJECT = Path(__file__).resolve().parent.parent
 PAYLOAD = PROJECT / "module/payload"
 DECISION = "oplus_camera_preview_decision_config.json"
 FILES = [
-    PAYLOAD / DECISION,
+    PROJECT / "module/system/odm/etc/camera/config" / DECISION,
     PAYLOAD / "unlock25mp" / DECISION,
     PAYLOAD / "face200m" / DECISION,
     PAYLOAD / "face200m/unlock25mp" / DECISION,

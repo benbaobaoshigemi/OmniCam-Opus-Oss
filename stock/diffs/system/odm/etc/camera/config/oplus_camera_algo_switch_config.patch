@@ -1,5 +1,5 @@
---- a/module/payload/oplus_camera_algo_switch_config
-+++ b/module/payload/oplus_camera_algo_switch_config
+--- a/module/system/odm/etc/camera/config/oplus_camera_algo_switch_config
++++ b/module/system/odm/etc/camera/config/oplus_camera_algo_switch_config
 @@ -61,7 +61,8 @@
            "aps_algo_dcg_fusion": 1,
            "aps_algo_rsp": 1,

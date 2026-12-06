@@ -1,5 +1,5 @@
---- a/module/payload/oplus_camera_config
-+++ b/module/payload/oplus_camera_config
+--- a/module/system/odm/etc/camera/config/oplus_camera_config
++++ b/module/system/odm/etc/camera/config/oplus_camera_config
 @@ -45,7 +45,7 @@
      "VendorTag": "com.oplus.camera.mode.data.db.version",
      "Type": "Byte",

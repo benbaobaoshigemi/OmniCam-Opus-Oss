@@ -1,5 +1,5 @@
---- a/module/payload/setting_Retro/SimTool_Master.ini
-+++ b/module/payload/setting_Retro/SimTool_Master.ini
+--- a/module/system/odm/etc/camera/basictone/setting_Retro/SimTool_Master.ini
++++ b/module/system/odm/etc/camera/basictone/setting_Retro/SimTool_Master.ini
 @@ -1,53 +1,53 @@
 -[platform]
 -forUltra  = 1

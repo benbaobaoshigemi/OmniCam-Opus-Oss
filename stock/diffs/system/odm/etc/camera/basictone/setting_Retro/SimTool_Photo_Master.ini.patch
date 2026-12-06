@@ -1,5 +1,5 @@
---- a/module/payload/setting_Retro/SimTool_Photo_Master.ini
-+++ b/module/payload/setting_Retro/SimTool_Photo_Master.ini
+--- a/module/system/odm/etc/camera/basictone/setting_Retro/SimTool_Photo_Master.ini
++++ b/module/system/odm/etc/camera/basictone/setting_Retro/SimTool_Photo_Master.ini
 @@ -7,16 +7,16 @@
  
  [LMTLut]

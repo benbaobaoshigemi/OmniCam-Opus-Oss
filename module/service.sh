@@ -1,9 +1,30 @@
 #!/system/bin/sh
 
 MODDIR=${0%/*}
+ODM_ROOT=$MODDIR/odm
+if [ ! -d "$ODM_ROOT" ] || [ -L "$ODM_ROOT" ]; then
+    ODM_ROOT=$MODDIR/system/odm
+fi
 
-# Same as post-mount.sh, in case Hybrid Mount registered the overlay after that ran.
-/data/adb/ksud umount remove /odm/lib64 > /dev/null 2>&1 || true
+# Same as post-mount.sh, in case Hybrid Mount registered an /odm overlay after that ran.
+KSUD=/data/adb/ksud
+[ -x "$KSUD" ] || KSUD=/data/adb/ksu/bin/ksud
+if [ -x "$KSUD" ]; then
+    for MNT in $(awk '
+        $5 == "/odm" || index($5, "/odm/") == 1 {
+            for (i = 7; i <= NF; i++) {
+                if ($i == "-") {
+                    if ($(i + 1) == "overlay" || $(i + 1) == "tmpfs" || $(i + 2) == "KSU" || $(i + 2) == "APatch" || $(i + 2) == "magisk" || $(i + 2) == "ricoh_pop_x9u" || index($4, "/adb/modules/") > 0 || index($(i + 2), "/loop") > 0) {
+                        print $5
+                    }
+                    break
+                }
+            }
+        }
+    ' /proc/self/mountinfo | sort -u); do
+        "$KSUD" umount remove "$MNT" > /dev/null 2>&1 || true
+    done
+fi
 PREF_DIR=/data/user/0/com.oplus.camera/shared_prefs
 PREF_FILE="$PREF_DIR/override_config_data.xml"
 APP=/data/user/0/com.oplus.camera
@@ -144,8 +165,8 @@ chown "$APP_UID:$APP_UID" "$PREF_FILE"
 chmod 0660 "$PREF_FILE"
 restorecon "$PREF_FILE" 2>/dev/null || true
 mkdir -p "$ASSET_DIR/setting_Retro" "$ASSET_DIR/meishe_lut" "$ASSET_DIR/pld_watermark" "$ASSET_DIR/apk_resources/json" "$ASSET_DIR/apk_resources/img" "$PLD_APP"
-cp -f "$MODDIR/payload/setting_Retro/"* "$ASSET_DIR/setting_Retro/"
-cp -f "$MODDIR/payload/meishe_lut/"* "$ASSET_DIR/meishe_lut/"
+cp -f "$ODM_ROOT/etc/camera/basictone/setting_Retro/"* "$ASSET_DIR/setting_Retro/"
+cp -f "$ODM_ROOT/etc/camera/meishe_lut/"* "$ASSET_DIR/meishe_lut/"
 cp -a "$MODDIR/payload/pld_watermark/." "$ASSET_DIR/pld_watermark/"
 cp -a "$MODDIR/payload/pld_watermark/." "$PLD_APP/"
 cp -a "$MODDIR/payload/apk_resources/." "$ASSET_DIR/apk_resources/"

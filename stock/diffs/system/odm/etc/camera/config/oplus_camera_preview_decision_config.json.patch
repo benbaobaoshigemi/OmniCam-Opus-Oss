@@ -1,5 +1,5 @@
---- a/module/payload/oplus_camera_preview_decision_config.json
-+++ b/module/payload/oplus_camera_preview_decision_config.json
+--- a/module/system/odm/etc/camera/config/oplus_camera_preview_decision_config.json
++++ b/module/system/odm/etc/camera/config/oplus_camera_preview_decision_config.json
 @@ -46,8 +46,26 @@
            }
          },

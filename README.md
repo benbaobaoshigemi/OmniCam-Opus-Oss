@@ -9,7 +9,7 @@ Find X9 Ultra（PMA110）的 KernelSU 模块与设置应用：理光 GR、POP、
 | 路径 | 内容 |
 |---|---|
 | `app/` | 设置应用与钩子：Java（`hook/*`）、Kotlin（`ui/*`）、C++（`cpp/*`，大师色彩引擎 `master_*`） |
-| `module/` | KSU 模块：脚本、`payload/` 配置与资源、`system/odm/lib64/` 库 |
+| `module/` | KSU 模块：脚本、`system/odm/` 配置与库、`payload/` 应用侧资源 |
 | `stock/` | 模块里厂商文件的原件（`originals/`）、补丁（`diffs/`）与清单（来源、哈希），`tools/stock_diff.py` 由原件重建成品，见 [STOCK.md](docs/STOCK.md) |
 | `tools/` | 生成与离线测试：`mastercolor/`（大师色彩）、`softlight/`（柔光权重表）、`symbols/`（混淆符号特征）、`opengate/`（OpenGate 调校、菜单与 UI layer）、`basictone_router/`（X9/X10 BasicTone 路由库源码）、`stock_diff.py`、`patch_25mp.py`、`bake_master_luts.py`、`offline_tests/` |
 | `tools/refs.py` | 仓库外参考资料的位置（`MUSE_REFS` 可改根目录） |

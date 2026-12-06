@@ -21,6 +21,7 @@ from Crypto.Cipher import AES  # noqa: E402
 from Crypto.Util.Padding import unpad  # noqa: E402
 
 STOCK = refs.STOCK_ODM / "odm/etc/camera/config"
+BASE_CONFIG = PROJECT / "module/system/odm/etc/camera/config"
 OUTPUT = PROJECT / "module/payload"
 OUT = OUTPUT / "unlock25mp"
 DECISION = "oplus_camera_preview_decision_config.json"
@@ -235,7 +236,7 @@ def run() -> None:
     the settings switch is on (unlock25mp.cpp), so nothing here is bound over /odm.
     """
     OUT.mkdir(exist_ok=True)
-    (OUT / "oplus_camera_aps_config").write_bytes(patched_aps((OUTPUT / "oplus_camera_aps_config").read_bytes()))
+    (OUT / "oplus_camera_aps_config").write_bytes(patched_aps((BASE_CONFIG / "oplus_camera_aps_config").read_bytes()))
     for lens in LENSES:
         name = f"lighthouse{lens}"
         (OUT / name).write_bytes(patched_lighthouse((STOCK / name).read_bytes()))

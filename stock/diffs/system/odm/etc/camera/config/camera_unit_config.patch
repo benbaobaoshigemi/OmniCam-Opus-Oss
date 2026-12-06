@@ -1,5 +1,5 @@
---- a/module/payload/camera_unit_config
-+++ b/module/payload/camera_unit_config
+--- a/module/system/odm/etc/camera/config/camera_unit_config
++++ b/module/system/odm/etc/camera/config/camera_unit_config
 @@ -22,7 +22,10 @@
        "movie_mode",
        "slowvideo_mode",

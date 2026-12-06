@@ -1,4 +1,4 @@
-"""Builds module/payload/algo/libAlgoInterface.so from the stock engine library of the current ROM.
+"""Builds module/system/odm/lib64/libAlgoInterface.so from the stock engine library of the current ROM.
 
 Patches (addresses are file offsets = link addresses of the stock library):
   * POP SDR sliders: the BasicTone gate of RearNormal / FrontNormal addCommonPipelines and the all-zero
@@ -26,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent
 STOCK = refs.STOCK_ODM / "odm/lib64/libAlgoInterface.so"
 STOCK_SHA256 = "e7d6ff3aff5147bb4feb31d31f35a2b0699118949800390fd76f1895442846c6"
-OUT = PROJECT / "module/payload/algo/libAlgoInterface.so"
+OUT = PROJECT / "module/system/odm/lib64/libAlgoInterface.so"
 NDK = Path(os.environ.get("ANDROID_NDK", Path.home() / "AppData/Local/Android/Sdk/ndk/29.0.14206865"))
 BIN = NDK / "toolchains/llvm/prebuilt/windows-x86_64/bin"
 

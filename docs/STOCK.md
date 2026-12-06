@@ -31,7 +31,7 @@
 | `cph2745` | OPPO CPH2745 |
 | `xiaomi17u` | 小米 17 Ultra |
 | `ndk` | Android NDK，路径为 NDK 目录内的相对路径（首段是版本号） |
-| `module` | 本模块的另一个文件，先重建它再派生（`unlock25mp/`、`face200m/` 里的配置都从 `payload/` 下的配置派生） |
+| `module` | 本模块的另一个文件，先重建它再派生（`unlock25mp/`、`face200m/` 里的配置都从 `system/odm/etc/camera/config/` 下的配置派生） |
 
 ## 重建与核对
 
@@ -59,4 +59,4 @@ python tools/stock_diff.py make
 
 ## 不在清单里的载荷
 
-`payload/master_color`（大师色彩表）、`meishe_lut`（滤镜 LUT）等由 `tools/` 下的脚本从本仓库数据生成。水印与画框素材（`leica_watermark`、`leica_series`、`more_series`、`phocus_watermark`、`pld_watermark`、`watermark_drawables`、`apk_resources`、`earth_explorer`、`watermark_master_styles`）尚未逐项登记来源。
+`payload/master_color`（大师色彩表）、`system/odm/etc/camera/meishe_lut`（滤镜 LUT）等由 `tools/` 下的脚本从本仓库数据生成。水印与画框素材（`leica_watermark`、`leica_series`、`more_series`、`phocus_watermark`、`pld_watermark`、`watermark_drawables`、`apk_resources`、`earth_explorer`、`watermark_master_styles`）尚未逐项登记来源。
