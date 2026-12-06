@@ -10,10 +10,15 @@
 // Offsets are for the engine libraries of ROM 17.0.1.200 (libAlgoInterface.so).
 #include <android/log.h>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <unordered_map>
 
 #include "native_hooks.h"
@@ -22,9 +27,50 @@ namespace {
 
 constexpr char kTag[] = "RicohGrPort";
 constexpr char kGrLmtPath[] = "/data/user/0/com.oplus.camera/files/ricoh_gr/lmt";
+constexpr char kGrLmtPrefix[] = "/data/user/0/com.oplus.camera/files/ricoh_gr/lmt/";
 constexpr char kHostLmtPath[] = "/odm/etc/camera/basictone/lmt";
+constexpr char kHostLmtPrefix[] = "/odm/etc/camera/basictone/lmt/";
 constexpr uint32_t kGrCaptureMode = 37;
 constexpr uint32_t kMasterCaptureMode = 33;
+constexpr off_t kLut16Bytes = 16 * 16 * 16 * 3 * 4;
+constexpr off_t kLut32Bytes = 32 * 32 * 32 * 3 * 4;
+
+// Direct syscalls bypass pop_path_remap's libc wrappers, avoiding recursion inside grRemapPath.
+bool statRaw(const char *path, struct stat &st) {
+    return path && ::syscall(__NR_newfstatat, AT_FDCWD, path, &st, 0) == 0;
+}
+
+bool isDirRaw(const char *path) {
+    struct stat st{};
+    return statRaw(path, st) && S_ISDIR(st.st_mode);
+}
+
+bool hasRegularSizeRaw(const char *path, off_t expected) {
+    struct stat st{};
+    return statRaw(path, st) && S_ISREG(st.st_mode) && st.st_size == expected;
+}
+
+bool grLmtReady() {
+    struct TableSpec {
+        const char *prefix;
+        off_t bytes;
+    };
+    static constexpr TableSpec kSpecs[] = {
+        {"CWCM16Lut", kLut16Bytes},
+        {"CWCM32Lut", kLut32Bytes},
+        {"SC16Lut", kLut16Bytes},
+        {"SC32Lut", kLut32Bytes},
+    };
+    char table[96];
+    for (const auto &spec : kSpecs) {
+        for (int i = 0; i < 9; ++i) {
+            std::snprintf(table, sizeof(table), "%s%s%d", kGrLmtPrefix, spec.prefix, i);
+            if (!hasRegularSizeRaw(table, spec.bytes)) return false;
+        }
+    }
+    return isDirRaw("/data/user/0/com.oplus.camera/files/ricoh_gr/lmt/Photo/Sensor0")
+        || isDirRaw("/odm/etc/camera/basictone/lmt/Photo/Sensor0");
+}
 
 // APS setting keys use libc++'s 24-byte short-string layout on this firmware.
 struct alignas(8) SettingKey {
@@ -188,18 +234,27 @@ uintptr_t hdrTransformRefProcess(void *frame) {
 }
 
 uintptr_t loadLut(void *object, int mode) {
-    // Intermediate ODT passes carry no profile; they keep the object's current LUTs.
+    char *lmtPath = static_cast<char *>(object) + 0x008;  // 256-byte path buffer
+    // Intermediate ODT passes carry no profile; they keep the object's current LUTs unless GR LUTs became invalid.
     if (activeProfile != kUnknown) {
-        char *lmtPath = static_cast<char *>(object) + 0x008;  // 256-byte path buffer
-        const char *desired = activeProfile == kGr ? kGrLmtPath
-                            : activeProfile == kMaster ? activeMasterDir.c_str() : kHostLmtPath;
+        int effectiveProfile = activeProfile;
+        if (effectiveProfile == kGr && !grLmtReady()) {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "GR LMT unavailable under %s, falling back to host LMT", kGrLmtPath);
+            effectiveProfile = kHost;
+        }
+        const char *desired = effectiveProfile == kGr ? kGrLmtPath
+                            : effectiveProfile == kMaster ? activeMasterDir.c_str() : kHostLmtPath;
         if (std::strlen(desired) < 240 && std::strcmp(lmtPath, desired) != 0) {
             std::strcpy(lmtPath, desired);
             // The path is not part of the vendor cache key, so a profile switch forces a reload.
             *reinterpret_cast<int *>(static_cast<char *>(object) + 0xeb0) = -1;
             __android_log_print(ANDROID_LOG_INFO, kTag, "BasicTone profile=%s path=%s",
-                                activeProfile == kGr ? "GR" : activeProfile == kMaster ? "master-colour" : "host", desired);
+                                effectiveProfile == kGr ? "GR" : effectiveProfile == kMaster ? "master-colour" : "host", desired);
         }
+    } else if (std::strcmp(lmtPath, kGrLmtPath) == 0 && !grLmtReady()) {
+        std::strcpy(lmtPath, kHostLmtPath);
+        *reinterpret_cast<int *>(static_cast<char *>(object) + 0xeb0) = -1;
+        __android_log_print(ANDROID_LOG_WARN, kTag, "GR LMT became unavailable under %s, resetting to host LMT", kGrLmtPath);
     }
     return originalLoadLut(object, mode);
 }
@@ -250,6 +305,36 @@ void hookBasicTone(HookFunction hook, void *handle) {
 
 bool basicToneMasterFrame() {
     return activeMaster;
+}
+
+const char *grRemapPath(const char *path, char *buf, size_t n) {
+    if (!path || std::strncmp(path, kGrLmtPrefix, sizeof(kGrLmtPrefix) - 1) != 0) return nullptr;
+    const char *rel = path + sizeof(kGrLmtPrefix) - 1;
+    while (rel[0] == '/' || (rel[0] == '.' && rel[1] == '/')) {
+        rel += (rel[0] == '/') ? 1 : 2;
+    }
+    if (!*rel || !std::strcmp(rel, ".") || std::strstr(rel, "..") || std::strstr(rel, ".tmp")) return nullptr;
+    // Palette LUTs stay out of the GR tree (same exclusion as service.sh).
+    if (std::strncmp(rel, "LMTPhotoLut", 11) == 0 || std::strncmp(rel, "SCLut", 5) == 0) return nullptr;
+    // GR's own 36 adjustment tables (SC16*, SC32*, CWCM*) come from files/ricoh_gr/lmt (service.sh or GrLmtFiles).
+    if (std::strncmp(rel, "SC16", 4) == 0 || std::strncmp(rel, "SC32", 4) == 0 || std::strncmp(rel, "CWCM", 4) == 0) return nullptr;
+    int written = std::snprintf(buf, n, "%s%s", kHostLmtPrefix, rel);
+    if (written <= 0 || static_cast<size_t>(written) >= n) return nullptr;
+    struct stat hostSt{};
+    if (!statRaw(buf, hostSt)) return nullptr;
+    // Subdirectories under lmt/ hold stock entries only; always serve read-only directory lookups from ODM
+    // so an interrupted service.sh copy never hides stock files. For regular files, accept the local copy
+    // only when its size matches the intact ODM copy.
+    if (S_ISDIR(hostSt.st_mode)) return buf;
+    struct stat localSt{};
+    if (statRaw(path, localSt)) {
+        if (S_ISREG(hostSt.st_mode)) {
+            if (S_ISREG(localSt.st_mode) && localSt.st_size == hostSt.st_size) return nullptr;
+        } else {
+            return nullptr;
+        }
+    }
+    return buf;
 }
 
 void onLibraryLoadedForGr(HookFunction hook, const char *name, void *handle) {

@@ -1,11 +1,14 @@
 package local.jiege.hook.masterlut;
 
+import android.os.Handler;
+import android.os.Looper;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Symbols;
 import local.jiege.hook.filters.FilterScope;
+import local.jiege.hook.gr.GrLmtFiles;
 
 /**
  * Master LUT slots: the module's own tables in the stock master BasicTone chain, Pre before the stock
@@ -25,12 +28,14 @@ public final class MasterLutSlots {
     public enum Param { CONTRAST, FX_BLUE, MONOPAN }
 
     private static final int[] values = new int[Param.values().length];
+    private static final Object APPLY_LOCK = new Object();
+    private static boolean contrastNeedsRebuild;
     private static volatile String previewMode;
     private static volatile Object lut3d;
 
     private MasterLutSlots() {}
 
-    private static native void nativeSetParams(int[] values);
+    private static native boolean nativeSetParams(int[] values);
     private static native void nativePreviewBegin(boolean master);
     private static native void nativePreviewEnd(float[] table, int size);
 
@@ -61,19 +66,54 @@ public final class MasterLutSlots {
     /** Sets one parameter (-100..100) for capture and preview, and recombines the preview table. */
     public static void set(Param param, int value) {
         int clamped = Math.max(-100, Math.min(100, value));
+        boolean retryContrast;
         synchronized (values) {
-            if (values[param.ordinal()] == clamped) return;
+            retryContrast = contrastNeedsRebuild && (param == Param.CONTRAST ? clamped != 0 : values[Param.CONTRAST.ordinal()] != 0);
+        }
+        if ((param == Param.CONTRAST && clamped != 0) || retryContrast) GrLmtFiles.ensure();
+        boolean rebuild;
+        synchronized (values) {
+            boolean changed = values[param.ordinal()] != clamped;
+            rebuild = changed || (contrastNeedsRebuild && (param == Param.CONTRAST ? clamped != 0 : values[Param.CONTRAST.ordinal()] != 0));
+            if (!rebuild) return;
             values[param.ordinal()] = clamped;
         }
-        nativeSetParams(snapshot());
+        applySlots(false);
+    }
+
+    /** Rebuilds the master contrast slot after GR SC tables are restored on demand. */
+    public static void onGrTablesRestored() {
+        boolean rebuild;
+        synchronized (values) {
+            rebuild = contrastNeedsRebuild && values[Param.CONTRAST.ordinal()] != 0;
+        }
+        if (rebuild) applySlots(true);
+    }
+
+    private static void applySlots(boolean postUpdateIfOffMain) {
+        synchronized (APPLY_LOCK) {
+            int[] snap = snapshot();
+            boolean contrastOk = nativeSetParams(snap);
+            synchronized (values) {
+                contrastNeedsRebuild = snap[Param.CONTRAST.ordinal()] != 0 && !contrastOk;
+            }
+        }
         final Object target = lut3d;
         // As the stock adjustments: their value callbacks recombine on the calling thread, so a drag
         // updates the preview live.
         if (target == null || !FilterScope.MASTER_MODE.equals(previewMode)) return;
-        try {
-            Symbols.get().call("Lut3d.update", target);
-        } catch (Throwable error) {
-            Log.e(TAG, "preview recombination failed", error);
+        Runnable update = () -> {
+            if (!FilterScope.MASTER_MODE.equals(previewMode)) return;
+            try {
+                Symbols.get().call("Lut3d.update", target);
+            } catch (Throwable error) {
+                Log.e(TAG, "preview recombination failed", error);
+            }
+        };
+        if (postUpdateIfOffMain && Looper.myLooper() != Looper.getMainLooper()) {
+            new Handler(Looper.getMainLooper()).post(update);
+        } else {
+            update.run();
         }
     }
 

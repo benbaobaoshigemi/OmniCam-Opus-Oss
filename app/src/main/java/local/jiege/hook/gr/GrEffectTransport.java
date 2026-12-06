@@ -1,6 +1,8 @@
 package local.jiege.hook.gr;
 
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
@@ -21,7 +23,11 @@ import local.jiege.hook.common.Symbols;
  */
 final class GrEffectTransport {
     private static final String TAG = "RicohGrPort";
-    private static final String GR_LMT_DIR = "/data/user/0/com.oplus.camera/files/ricoh_gr/lmt";
+    private static final String GR_LMT_DIR = GrLmtFiles.DIR;
+    private static volatile Object lutManager;
+    private static volatile Object[] lastGrLoadArgs;
+    private static volatile boolean inGrPreview;
+    private static volatile String loadedPreviewDir;
 
     private GrEffectTransport() {}
 
@@ -33,27 +39,81 @@ final class GrEffectTransport {
     }
 
     private static void hookPreviewLut(final Symbols symbols, ClassLoader classLoader) {
-        final ThreadLocal<Boolean> loadingGrLut = new ThreadLocal<>();
+        final ThreadLocal<Boolean> loadingGrCall = new ThreadLocal<>();
+        final ThreadLocal<String> loadingGrDir = new ThreadLocal<>();
+        final ThreadLocal<Boolean> expectedInit = new ThreadLocal<>();
         XposedBridge.hookMethod(symbols.method("Lut3d.load"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 boolean gr = "gr".equals(param.args[2]);
-                // Entering or leaving GR invalidates the cached LUT (index = -1).
-                if (gr != "gr".equals(symbols.get("Lut3d.mode", param.thisObject))) {
-                    Lut3dInvalidate.now(param.thisObject, param.args);
+                boolean wasGr = "gr".equals(symbols.get("Lut3d.mode", param.thisObject));
+                boolean loads = param.args.length > 0 && param.args[0] instanceof Integer && (Integer) param.args[0] != -1;
+                lutManager = param.thisObject;
+                inGrPreview = gr;
+                expectedInit.set(Boolean.FALSE);
+                if (gr && loads) {
+                    lastGrLoadArgs = param.args.clone();
+                    String desiredDir = GrLmtFiles.ensure() ? GR_LMT_DIR : null;
+                    // Entering GR or switching between stock fallback and recovered GR tables must bypass the manager's cache shortcut.
+                    if (!wasGr || !String.valueOf(desiredDir).equals(String.valueOf(loadedPreviewDir))) {
+                        Lut3dInvalidate.now(param.thisObject, param.args);
+                        expectedInit.set(Boolean.TRUE);
+                    }
+                    loadingGrCall.set(Boolean.TRUE);
+                    loadingGrDir.set(desiredDir);
+                } else {
+                    if (gr != wasGr) {
+                        Lut3dInvalidate.now(param.thisObject, param.args);
+                    }
+                    if (gr) lastGrLoadArgs = null;
+                    loadedPreviewDir = null;
+                    loadingGrCall.set(Boolean.FALSE);
+                    loadingGrDir.set(null);
                 }
-                loadingGrLut.set(gr);
             }
 
             @Override protected void afterHookedMethod(MethodHookParam param) {
-                loadingGrLut.remove();
+                if (param.hasThrowable() || (Boolean.TRUE.equals(expectedInit.get()) && Boolean.FALSE.equals(param.getResult()))) {
+                    loadedPreviewDir = null;
+                }
+                loadingGrCall.remove();
+                loadingGrDir.remove();
+                expectedInit.remove();
             }
         });
         XposedBridge.hookAllMethods(XposedHelpers.findClass("com.oplus.ocs.camera.CombineLutHelper", classLoader), "init",
             new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    if (Boolean.TRUE.equals(loadingGrLut.get())) param.args[0] = GR_LMT_DIR;
+                    if (!Boolean.TRUE.equals(loadingGrCall.get())) return;
+                    expectedInit.set(Boolean.TRUE);
+                    String dir = loadingGrDir.get();
+                    if (dir != null) param.args[0] = dir;
+                }
+
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (!Boolean.TRUE.equals(loadingGrCall.get())) return;
+                    loadedPreviewDir = (param.hasThrowable() || Boolean.FALSE.equals(param.getResult())) ? null : loadingGrDir.get();
                 }
             });
+    }
+
+    private static void reloadGrPreview(final Symbols symbols) {
+        final Object lut = lutManager;
+        final Object[] args = lastGrLoadArgs;
+        if (lut == null || args == null || !inGrPreview || !GrState.isGrMode() || GR_LMT_DIR.equals(loadedPreviewDir)) return;
+        try {
+            symbols.call("Lut3d.load", lut, args);
+            if (GR_LMT_DIR.equals(loadedPreviewDir) && symbols.has("Lut3d.update")) {
+                new Handler(Looper.getMainLooper()).post(() -> {
+                    try {
+                        if (inGrPreview && GrState.isGrMode()) symbols.call("Lut3d.update", lut);
+                    } catch (Throwable error) {
+                        Log.e(TAG, "GR preview update failed", error);
+                    }
+                });
+            }
+        } catch (Throwable error) {
+            Log.e(TAG, "GR preview reload failed", error);
+        }
     }
 
     private static void hookCaptureStage(final Symbols symbols, final ClassLoader classLoader) {
@@ -62,6 +122,9 @@ final class GrEffectTransport {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 GrState.currentMode = param.thisObject;
                 if (!GrState.isGrMode()) return;
+                if (GrLmtFiles.ensure() && inGrPreview && !GR_LMT_DIR.equals(loadedPreviewDir)) {
+                    reloadGrPreview(symbols);
+                }
                 try {
                     byte[] effect = loadEffectBytes(symbols);
                     if (effect == null || effect.length == 0) {

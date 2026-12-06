@@ -11,7 +11,9 @@ public final class GrPort {
 
     private GrPort() {}
 
-    public static void installCamera(ClassLoader classLoader) {
+    public static void installCamera(ClassLoader classLoader, boolean mainProcess) {
+        // Stage missing GR adjustment LUTs up front so MasterContrast (SC16Lut3..5) and GR both find them after pm clear.
+        if (mainProcess) GrLmtFiles.ensure();
         try {
             // The other GR hooks assume the GR mode runs; without it they stay out.
             GrModeHooks.install(classLoader);

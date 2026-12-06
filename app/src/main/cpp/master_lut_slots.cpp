@@ -178,10 +178,17 @@ void monoPanStage(float rgb[3]) {
 }
 
 
-std::shared_ptr<const Slots> build(const int values[kParamCount]) {
+std::shared_ptr<const Slots> build(const int values[kParamCount], bool &contrastOk) {
     auto built = std::make_shared<Slots>();
+    contrastOk = true;
     Stage stage;
-    if (values[kContrast] != 0 && contrastStage(values[kContrast], stage)) built->pre.push_back(stage);
+    if (values[kContrast] != 0) {
+        if (contrastStage(values[kContrast], stage)) {
+            built->pre.push_back(stage);
+        } else {
+            contrastOk = false;
+        }
+    }
     // 彩色 Fx 蓝: 0..100 (Fujifilm 弱 / 强 at about 50 / 100).
     if (values[kFxBlue] > 0) {
         float amount = static_cast<float>(std::min(values[kFxBlue], 100));
@@ -297,14 +304,16 @@ void onLibraryLoadedForLutSlots(HookFunction hook, const char *name, void *handl
     }
 }
 
-extern "C" JNIEXPORT void JNICALL
+extern "C" JNIEXPORT jboolean JNICALL
 Java_local_jiege_hook_masterlut_MasterLutSlots_nativeSetParams(JNIEnv *env, jclass, jintArray values) {
     int params[kParamCount] = {};
     jsize length = std::min<jsize>(env->GetArrayLength(values), kParamCount);
     env->GetIntArrayRegion(values, 0, length, params);
-    auto built = build(params);
+    bool contrastOk = true;
+    auto built = build(params, contrastOk);
     std::lock_guard<std::mutex> lock(slotsMutex);
     current = built;
+    return contrastOk ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL

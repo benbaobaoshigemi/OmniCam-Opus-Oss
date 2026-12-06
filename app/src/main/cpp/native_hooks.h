@@ -43,6 +43,8 @@ void onLibraryLoadedForSoftLight(HookFunction hook, const char *name, void *hand
 
 // GR port: called for every library the camera process loads.
 void onLibraryLoadedForGr(HookFunction hook, const char *name, void *handle);
+// Serves stock LMT entries under files/ricoh_gr/lmt from /odm when camera data was cleared without re-running service.sh.
+const char *grRemapPath(const char *path, char *buf, size_t n);
 // True while BasicTone processes a master capture (set by the GR port's processCore hook).
 bool basicToneMasterFrame();
 

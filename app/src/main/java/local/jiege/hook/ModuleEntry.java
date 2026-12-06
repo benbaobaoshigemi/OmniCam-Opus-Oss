@@ -153,7 +153,7 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             Log.guard("CameraLog", "camera log mirror", () -> CameraLogMirror.install(classLoader));
             MasterFilterCompletion.installCamera(classLoader);
             LegacyFilterPanel.installCamera(classLoader);
-            GrPort.installCamera(classLoader);
+            GrPort.installCamera(classLoader, CAMERA.equals(param.processName));
             WatermarkHooks.installCamera(classLoader);
             MasterColor.installCamera(classLoader);
             ShutterSound.installCamera(classLoader);

@@ -41,7 +41,7 @@ static bool destExists(const char *path) {
     return ok == 0;
 }
 
-static const char *remap(const char *path, char *buf, size_t n) {
+static const char *remap(const char *path, char *buf, size_t n, bool forWrite = false) {
     if (bypass || !path) {
         return path;
     }
@@ -51,6 +51,11 @@ static const char *remap(const char *path, char *buf, size_t n) {
     masterColorPreparePath(path);
     if (const char *mapped = masterColorRemapPath(path, buf, n)) {
         return mapped;
+    }
+    if (!forWrite) {
+        if (const char *mapped = grRemapPath(path, buf, n)) {
+            return mapped;
+        }
     }
     if (const char *mapped = naturalRemapPath(path, buf, n)) {
         return mapped;
@@ -81,17 +86,29 @@ static const char *remap(const char *path, char *buf, size_t n) {
     return path;
 }
 
+// O_TMPFILE includes O_DIRECTORY on Linux, so test the full mask rather than (flags & O_TMPFILE) != 0
+// to avoid treating read-only directory opens (O_RDONLY | O_DIRECTORY) as write opens.
+static bool hasOpenModeArg(int flags) {
+    return (flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE;
+}
+
+static bool isWriteOpenFlags(int flags) {
+    return (flags & O_ACCMODE) != O_RDONLY
+        || (flags & (O_CREAT | O_TRUNC | O_APPEND)) != 0
+        || (flags & O_TMPFILE) == O_TMPFILE;
+}
+
 static int hookedOpenat(int dirfd, const char *path, int flags, ...) {
     mode_t mode = 0;
-    if (flags & O_CREAT) {
+    if (hasOpenModeArg(flags)) {
         __builtin_va_list args;
         __builtin_va_start(args, flags);
         mode = __builtin_va_arg(args, int);
         __builtin_va_end(args);
     }
     char buf[512];
-    const char *mapped = remap(path, buf, sizeof(buf));
-    if (flags & O_CREAT) {
+    const char *mapped = remap(path, buf, sizeof(buf), isWriteOpenFlags(flags));
+    if (hasOpenModeArg(flags)) {
         return originalOpenat(dirfd, mapped, flags, mode);
     }
     return originalOpenat(dirfd, mapped, flags);
@@ -99,15 +116,15 @@ static int hookedOpenat(int dirfd, const char *path, int flags, ...) {
 
 static int hookedOpen(const char *path, int flags, ...) {
     mode_t mode = 0;
-    if (flags & (O_CREAT | O_TMPFILE)) {
+    if (hasOpenModeArg(flags)) {
         __builtin_va_list args;
         __builtin_va_start(args, flags);
         mode = __builtin_va_arg(args, int);
         __builtin_va_end(args);
     }
     char buf[512];
-    const char *mapped = remap(path, buf, sizeof(buf));
-    if (flags & (O_CREAT | O_TMPFILE)) {
+    const char *mapped = remap(path, buf, sizeof(buf), isWriteOpenFlags(flags));
+    if (hasOpenModeArg(flags)) {
         return originalOpen(mapped, flags, mode);
     }
     return originalOpen(mapped, flags);
@@ -115,7 +132,7 @@ static int hookedOpen(const char *path, int flags, ...) {
 
 static int hookedFaccessat(int dirfd, const char *path, int mode, int flags) {
     char buf[512];
-    return originalFaccessat(dirfd, remap(path, buf, sizeof(buf)), mode, flags);
+    return originalFaccessat(dirfd, remap(path, buf, sizeof(buf), (mode & W_OK) != 0), mode, flags);
 }
 
 static int hookedFstatat(int dirfd, const char *path, void *st, int flags) {
@@ -125,12 +142,13 @@ static int hookedFstatat(int dirfd, const char *path, void *st, int flags) {
 
 static FILE *hookedFopen(const char *path, const char *mode) {
     char buf[512];
-    return originalFopen(remap(path, buf, sizeof(buf)), mode);
+    bool forWrite = mode && (mode[0] != 'r' || std::strchr(mode, '+') != nullptr);
+    return originalFopen(remap(path, buf, sizeof(buf), forWrite), mode);
 }
 
 static int hookedOpen2(const char *path, int flags) {
     char buf[512];
-    return originalOpen2(remap(path, buf, sizeof(buf)), flags);
+    return originalOpen2(remap(path, buf, sizeof(buf), isWriteOpenFlags(flags)), flags);
 }
 
 static void hookSymbol(HookFunction hook, void *handle, const char *symbol, void *replacement, void **original) {

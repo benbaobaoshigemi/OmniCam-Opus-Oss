@@ -6,6 +6,9 @@ plugins {
 val generatedFilmAssets = layout.buildDirectory.dir("generated/film_assets")
 val syncFilmAsset = tasks.register<Sync>("syncFilmAsset") {
     from(rootProject.file("module/payload/master_color/fotufilm.bin"))
+    from(rootProject.file("module/payload/gr_adjustment_lmt")) {
+        into("gr_adjustment_lmt")
+    }
     into(generatedFilmAssets)
 }
 
