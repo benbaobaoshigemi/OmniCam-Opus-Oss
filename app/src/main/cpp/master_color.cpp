@@ -1,6 +1,6 @@
 // Master mode: live master-colour look (HNCS, Lumix, film, Canon, Darktable, Leica) in place of the stock master LMT.
 //
-// Capture (BasicTone, gr_basictone.cpp): getLmtParams reads the frame's CCT, CCM and luxindex;
+// Capture (BasicTone, camera_capture_hooks.cpp): getLmtParams reads the frame's CCT, CCM and luxindex;
 // processCore picks the path from the input size (thumbnail 1280x960 vs full); loadLut points the
 // LMT directory at files/jiege/mastercolor/live/<key>, baked here on first use (master_core.cpp).
 // Preview (CombineLut, MasterColor.java): the Java side writes live/<dir>/key.bin and points the
@@ -9,10 +9,6 @@
 // between identical tables) unless the directory holds its own (blend mode, x8u), and every other name
 // as the stock ODM lmt entry (SC / CWCM stay stock).
 //
-// files/jiege/mastercolor/look (written by MasterColor.java from the 大师色彩 setting) selects the look and carries the
-// style's own settings (masterColorLook): "oppo" keeps the stock master LMT; any other look id is a style plugin's
-// (master_style.h). A missing file means HNCS, the default. Blend mode adds the tone and colour weights (percent):
-// the directory then holds all six LMTLut0..5, each the stock table blended with the look.
 #include <android/log.h>
 #include <camera/NdkCameraManager.h>
 #include <camera/NdkCameraMetadataTags.h>
@@ -31,7 +27,9 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -44,6 +42,7 @@
 #include "master_core.h"
 #include "master_camera_id.h"
 #include "native_hooks.h"
+#include "capture_output_state.h"
 
 void *gAlgoInterfaceHandle = nullptr;
 
@@ -58,7 +57,7 @@ constexpr int kPruneBatch = 32;
 constexpr long long kKeepBytes = 192ll << 20;  // live directories are pruned past this much disk (blend tables are 19 MB each)
 constexpr size_t kRecent = 8;                  // the directories most recently handed to the camera are never pruned
 
-thread_local bool inMaster = false;  // bake I/O re-enters the libc path hooks
+thread_local bool handlingMasterLutIo = false;  // bake I/O re-enters the libc path hooks
 std::mutex bakeMutex;
 
 bool exists(const std::string &path) {
@@ -72,17 +71,22 @@ bool existsRaw(const char *path) {
     return ::syscall(__NR_faccessat, AT_FDCWD, path, F_OK) == 0;
 }
 
-bool engine() {
+bool ensureMasterColorEngineReady() {
     if (mastercolor::engineReady()) return true;
-    static std::once_flag once;
-    static bool ok = false;
-    std::call_once(once, [] {
-        std::string error;
-        ok = mastercolor::loadEngine(std::string(kRoot) + "/hncs_engine.bin", &error);
-        if (ok) __android_log_print(ANDROID_LOG_INFO, kTag, "engine ready");
-        else __android_log_print(ANDROID_LOG_ERROR, kTag, "engine unavailable: %s", error.c_str());
-    });
-    return ok;
+    static std::mutex initialization;
+    static auto retryAfter = std::chrono::steady_clock::time_point::min();
+    std::lock_guard<std::mutex> lock(initialization);
+    if (mastercolor::engineReady()) return true;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < retryAfter) return false;
+    std::string error;
+    if (mastercolor::loadEngine(std::string(kRoot) + "/hncs_engine.bin", &error)) {
+        __android_log_print(ANDROID_LOG_INFO, kTag, "engine ready");
+        return true;
+    }
+    retryAfter = now + std::chrono::seconds(1);
+    __android_log_print(ANDROID_LOG_ERROR, kTag, "engine unavailable, retryable: %s", error.c_str());
+    return false;
 }
 
 void removeTree(const std::string &dir) {
@@ -160,7 +164,7 @@ void prune() {
     static std::atomic_flag running = ATOMIC_FLAG_INIT;
     if (running.test_and_set()) return;
     std::thread([] {
-        inMaster = true;   // its stat calls go through the path hooks
+        handlingMasterLutIo = true;   // its stat calls go through the path hooks
         pruneNow();
         running.clear();
     }).detach();
@@ -215,7 +219,7 @@ private:
 bool ensure(const std::string &dir, const mastercolor::Key &key) {
     markUsed(dir);
     if (exists(dir + "/LMTLut0")) return true;
-    if (!engine()) return false;
+    if (!ensureMasterColorEngineReady()) return false;
     std::unique_lock<std::mutex> lock(bakeMutex);
     if (exists(dir + "/LMTLut0")) return true;
     ::mkdir(kRoot, 0770);
@@ -363,43 +367,195 @@ bool cameraLens(const std::string &id, std::string &lens) {
     return ok;
 }
 
-}  // namespace
+// The original capture timestamp and elapsedRealtimeNanos share a clock within one boot. Persist changes
+// so a restarted camera can still finish an older shot, even after further selections.
+std::mutex selectionMutex;
+struct Selection {
+    mastercolor::Key key;
+    std::vector<uint8_t> settings;
+};
+// A boundary ends the preceding selection. It carries no style or preset.
+constexpr uint32_t kEndSelection = UINT32_MAX;
+std::map<int64_t, std::optional<Selection>> selections;
+// Map nodes stay valid across later selections. Only the master BasicTone node registers shots.
+struct PendingPreset {
+    const Selection *selection;
+    double gainMapMax = 0;
+};
+std::unordered_map<int64_t, PendingPreset> pendingPresets;
 
-// look file: line 1 the look name, lines 2 and 3 the blend mode's tone and colour weights in percent (missing = 100,
-// plain replacement), then one "name value" line per setting of the look's style (mastercolor::Key::params; the
-// style reads, clamps and defaults them, so a setting without a line is the style's default).
-bool masterColorLook(std::string &look, float &toneWeight, float &colourWeight, mastercolor::Params &params) {
-    look = "hncs";
-    toneWeight = colourWeight = 1;
-    params.clear();
-    if (FILE *file = std::fopen((std::string(kRoot) + "/look").c_str(), "re")) {
-        char buf[1024] = {};
-        size_t n = std::fread(buf, 1, sizeof(buf) - 1, file);
-        std::fclose(file);
-        buf[n] = 0;
-        std::istringstream lines(buf);
-        std::string line;
-        for (int index = 0; std::getline(lines, line); ++index) {
-            while (!line.empty() && (line.back() == ' ' || line.back() == '\r')) line.pop_back();
-            if (index == 0) {
-                if (!line.empty()) look = line;
-            } else if (index <= 2) {
-                float percent = std::strtof(line.c_str(), nullptr);
-                float weight = !line.empty() && std::isfinite(percent) ? std::min(std::max(percent, 0.0f), 100.0f) / 100.0f : 1.0f;
-                (index == 1 ? toneWeight : colourWeight) = weight;
-            } else {
-                char name[40];
-                float value;
-                if (std::sscanf(line.c_str(), "%39s %f", name, &value) == 2 && std::isfinite(value)) params[name] = value;
+bool readSelection(const std::vector<uint8_t> &bytes, Selection &out) {
+    if (bytes.size() < 2) return false;
+    size_t start = 2 + bytes[0] + (size_t(bytes[1]) << 8);
+    if (start > bytes.size()) return false;
+    out.settings.assign(bytes.begin() + 2, bytes.begin() + start);
+    return mastercolor::readKeyBytes(bytes.data() + start, bytes.size() - start, out.key);
+}
+
+void loadSelections(FILE *file) {
+    int64_t since;
+    uint32_t size;
+    while (fread(&since, sizeof since, 1, file) && fread(&size, sizeof size, 1, file)) {
+        if (size == kEndSelection) {
+            selections.emplace(since, std::nullopt);
+            continue;
+        }
+        if (size > 4096) break;
+        std::vector<uint8_t> bytes(size);
+        Selection selection;
+        if (fread(bytes.data(), 1, size, file) != size || !readSelection(bytes, selection)) break;
+        selections.emplace(since, std::move(selection));
+    }
+}
+
+void writeSelection(FILE *file, int64_t since, const std::vector<uint8_t> *bytes) {
+    const uint32_t size = bytes ? static_cast<uint32_t>(bytes->size()) : kEndSelection;
+    fwrite(&since, sizeof since, 1, file);
+    fwrite(&size, sizeof size, 1, file);
+    if (bytes) fwrite(bytes->data(), 1, size, file);
+}
+
+bool appendSelection(int boot, int64_t since, std::optional<Selection> selection,
+                     const std::vector<uint8_t> *bytes, int64_t processStart = 0) {
+    std::lock_guard<std::mutex> lock(selectionMutex);
+    const std::string path = std::string(kRoot) + "/selections-v2";
+    FILE *file = fopen(path.c_str(), "a+e");
+    if (file && selections.empty()) {
+        rewind(file);
+        int previous;
+        if (fread(&previous, sizeof previous, 1, file) && previous == boot) {
+            loadSelections(file);
+            // Older shots keep their original record. The new process cannot inherit it
+            // for shots preceding its first settings snapshot.
+            fseek(file, 0, SEEK_END);
+            if (!selections.empty() && selections.rbegin()->second && selections.rbegin()->first < processStart) {
+                selections.emplace(processStart, std::nullopt);
+                writeSelection(file, processStart, nullptr);
             }
+        } else {
+            file = freopen(path.c_str(), "we", file);
+            if (file) fwrite(&boot, sizeof boot, 1, file);
         }
     }
-    return look != "oppo";
+    if (file) {
+        writeSelection(file, since, bytes);
+        if (fclose(file)) __android_log_print(ANDROID_LOG_ERROR, kTag, "cannot save colour selection");
+    } else {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "cannot open colour selections");
+    }
+    __android_log_print(ANDROID_LOG_INFO, kTag, "selection since=%lld look=%s",
+                        (long long)since, selection ? selection->key.look.c_str() : "<end>");
+    return selections.emplace(since, std::move(selection)).second;
+}
+
+}  // namespace
+
+bool mastercolor::ensureEngine() { return ensureMasterColorEngineReady(); }
+
+extern "C" JNIEXPORT jboolean JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativeSelect(
+        JNIEnv *env, jclass, jint boot, jlong processStart, jlong since, jbyteArray array) {
+    std::vector<uint8_t> bytes(env->GetArrayLength(array));
+    env->GetByteArrayRegion(array, 0, bytes.size(), reinterpret_cast<jbyte *>(bytes.data()));
+    Selection selection;
+    if (!readSelection(bytes, selection)) return JNI_FALSE;
+    return appendSelection(boot, since, std::move(selection), &bytes, processStart);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativeEndSelection(
+        JNIEnv *, jclass, jint boot, jlong since) {
+    // Only called when this process already published a selection.
+    appendSelection(boot, since, std::nullopt, nullptr);
+}
+
+// AlgoProcessData + 8 is the original capture timestamp shared by quick and main.
+// HybridRaw may replace SENSOR_TIMESTAMP with a different reference exposure.
+int64_t masterColorShotId(void *frame) {
+    return *reinterpret_cast<const int64_t *>(static_cast<const char *>(frame) + 8);
+}
+
+bool masterColorSelection(int64_t shotId, MasterColorCapture &out, bool forSave) {
+    std::lock_guard<std::mutex> lock(selectionMutex);
+    auto next = selections.upper_bound(shotId);
+    if (next == selections.begin()) return false;
+    const auto &entry = std::prev(next)->second;
+    if (!entry) return false;
+    const Selection &selection = *entry;
+    if (forSave && shotId > 0) {
+        pendingPresets.try_emplace(shotId, PendingPreset{&selection});
+        // Capture metadata can be read again after a storage retry, or by a distinct output.
+        // Retain only a recent bounded set; the oldest capture IDs are in boot-clock order.
+        while (pendingPresets.size() > 256) {
+            auto oldest = std::min_element(pendingPresets.begin(), pendingPresets.end(),
+                    [](const auto &a, const auto &b) { return a.first < b.first; });
+            pendingPresets.erase(oldest);
+        }
+    }
+    const auto &key = selection.key;
+    out.shotId = shotId;
+    out.look = key.look;
+    out.toneWeight = key.toneWeight;
+    out.colourWeight = key.colourWeight;
+    out.params = key.params;
+    return key.look != "oppo";
+}
+
+// Preset v2: raw settings followed by the effective rendering key. Values are exact
+// signed bytes when possible, otherwise the original little-endian binary32.
+static std::vector<uint8_t> encodePreset(const Selection &selection) {
+    const auto &key = selection.key;
+    static constexpr std::string_view names[] = {
+#define PHOTO_PRESET_V2_PARAM(name) #name,
+#include "../assets/photo_preset_v2_parameters.def"
+#undef PHOTO_PRESET_V2_PARAM
+    };
+    static_assert(sizeof(names) / sizeof(names[0]) == 49);
+    const size_t size = selection.settings.size();
+    std::vector<uint8_t> bytes{2, uint8_t(size), uint8_t(size >> 8)};
+    bytes.insert(bytes.end(), selection.settings.begin(), selection.settings.end());
+    bytes.push_back(uint8_t(key.look.size()));
+    bytes.insert(bytes.end(), key.look.begin(), key.look.end());
+    bytes.push_back(uint8_t(std::lround(key.toneWeight * 100)));
+    bytes.push_back(uint8_t(std::lround(key.colourWeight * 100)));
+    for (const auto &[name, value] : key.params) {
+        auto it = std::find(std::begin(names), std::end(names), name);
+        const int id = it == std::end(names) ? 0 : int(it - names) + 1;
+        const bool small = value >= -128 && value <= 127 && std::trunc(value) == value;
+        bytes.push_back(id | (small ? 0x80 : 0));
+        if (!id) {
+            bytes.push_back(uint8_t(name.size()));
+            bytes.insert(bytes.end(), name.begin(), name.end());
+        }
+        if (small) bytes.push_back(uint8_t(int(value)));
+        else {
+            const auto *p = reinterpret_cast<const uint8_t *>(&value);
+            bytes.insert(bytes.end(), p, p + sizeof(value));
+        }
+    }
+    return bytes;
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_local_jiege_hook_mastercolor_MasterPresetWriter_nativeReadCapturePreset(
+        JNIEnv *env, jclass, jlong shotId, jdoubleArray gainMapMax) {
+    Selection selection;
+    double gainMax;
+    {
+        std::lock_guard<std::mutex> lock(selectionMutex);
+        auto it = pendingPresets.find(shotId);
+        if (it == pendingPresets.end()) return nullptr;
+        selection = *it->second.selection;
+        gainMax = it->second.gainMapMax;
+    }
+    if (gainMapMax && env->GetArrayLength(gainMapMax) >= 1)
+        env->SetDoubleArrayRegion(gainMapMax, 0, 1, &gainMax);
+    auto bytes = encodePreset(selection);
+    auto result = env->NewByteArray(bytes.size());
+    if (result) env->SetByteArrayRegion(result, 0, bytes.size(), reinterpret_cast<const jbyte *>(bytes.data()));
+    return result;
 }
 
 // Reads the per-frame inputs of a master capture. False (with a logged reason) keeps it stock.
 bool masterColorCaptureInfo(void *frame, int cctFromParams, MasterColorCapture &out) {
-    if (!engine()) return false;
+    if (!ensureMasterColorEngineReady()) return false;
     FrameMeta m;
     if (!frameMeta(frame, m)) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "capture: frame metadata unavailable, stock LMT");
@@ -476,96 +632,114 @@ bool masterColorCaptureInfo(void *frame, int cctFromParams, MasterColorCapture &
     return true;
 }
 
-namespace {
-// The scene data (CCT, lens) of the frames whose LMT was chosen, newest last, found again by the frame's post-AWB CCM: HybridRaw's ProProc,
-// which runs before the filter node, has the CCM and nothing else of the frame's metadata.
-struct SceneOfFrame {
-    std::array<float, 9> ccm;
-    int cct;
-    std::string lens;
-};
-std::mutex sceneMutex;
-std::vector<SceneOfFrame> sceneOfFrames;
-constexpr size_t kSceneOfFrames = 12;
-}  // namespace
-
-bool masterColorSceneOfFrame(const float ccm[9], int &cct, std::string &lens) {
-    std::lock_guard<std::mutex> lock(sceneMutex);
-    for (size_t i = sceneOfFrames.size(); i-- > 0;) {
-        const SceneOfFrame &frame = sceneOfFrames[i];
-        bool same = true;
-        for (int k = 0; k < 9 && same; k++) same = std::fabs(frame.ccm[k] - ccm[k]) < 2e-3f;
-        if (same) {
-            cct = frame.cct;
-            lens = frame.lens;
-            return true;
-        }
-    }
-    return false;
-}
-
 // The Leica AWB plane point the preview shows now (MasterColor.java, after smoothing); x < 0: none.
-std::atomic<int> previewAwbX{-1}, previewAwbY{-1};
+std::atomic<uint64_t> previewAwbPointPacked{0};
 bool previewAwbPoint(int &x, int &y) {
-    x = previewAwbX.load(), y = previewAwbY.load();
-    return x >= 0 && y >= 0;
+    const uint64_t pair = previewAwbPointPacked.load();
+    if (!pair) return false;
+    x = int((pair >> 32) - 1);
+    y = int(uint32_t(pair) - 1);
+    return true;
 }
-
 extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativeSetPreviewAwb(JNIEnv *, jclass, jint x, jint y) {
-    previewAwbX.store(x), previewAwbY.store(y);
+    previewAwbPointPacked.store(x < 0 || y < 0 ? 0 :
+            ((uint64_t(uint32_t(x) + 1) << 32) | (uint32_t(y) + 1)));
 }
 
 namespace {
-// The tail of every capture whose LMT was chosen (null: the stock HDRTransform result stays), newest last, found again by HDRTransform
-// through the frame's sensor timestamp: the settings may have changed since, and a large image is finished in the background.
-struct TailOfFrame {
-    int64_t timestamp;
+using CapturePath = mastercolor::Path;
+using OutputIdentity = CaptureOutputIdentity<CapturePath>;
+struct CaptureOutput {
+    bool custom = false;
     std::shared_ptr<const mastercolor::HdrTail> tail;
+    MasterQuickSplit lookup;
 };
-std::mutex tailMutex;
-std::vector<TailOfFrame> tailOfFrames;
-constexpr size_t kTailOfFrames = 48;
-thread_local void *hdrFrame = nullptr;
-std::atomic<void *> quickHdrFrame{nullptr};
+CaptureOutputStore<OutputIdentity, CaptureOutput, 96> outputs;
+std::mutex outputMutex;
+thread_local std::optional<OutputIdentity> mainHdrFrame;
+std::optional<OutputIdentity> quickHdrFrame;
 
-void rememberTail(int64_t timestamp, std::shared_ptr<const mastercolor::HdrTail> tail) {
-    std::lock_guard<std::mutex> lock(tailMutex);
-    tailOfFrames.erase(std::remove_if(tailOfFrames.begin(), tailOfFrames.end(), [&](const TailOfFrame &t) { return t.timestamp == timestamp; }),
-                       tailOfFrames.end());
-    if (tailOfFrames.size() >= kTailOfFrames) tailOfFrames.erase(tailOfFrames.begin());
-    tailOfFrames.push_back({timestamp, std::move(tail)});
-}
-}  // namespace
-
-void masterColorSetHdrFrame(void *frame) { hdrFrame = frame; }
-void masterColorSetQuickHdrFrame(void *frame) { quickHdrFrame.store(frame); }
-
-std::shared_ptr<const mastercolor::HdrTail> masterColorHdrTail() {
-    void *frame = hdrFrame ? hdrFrame : quickHdrFrame.load();
+std::optional<OutputIdentity> identifyOutput(void *frame, CapturePath path) {
     FrameMeta m;
     RoEntry e{};
-    if (!frame || !frameMeta(frame, m) || m.find(m.metadata, ACAMERA_SENSOR_TIMESTAMP, &e) != 0 || e.count < 1) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag, "HDRTransform: no frame (%p) or timestamp", frame);
-        return nullptr;
-    }
+    if (!frame || !frameMeta(frame, m) || m.find(m.metadata, ACAMERA_SENSOR_TIMESTAMP, &e) != 0
+        || e.count < 1 || !e.data || e.type != ACAMERA_TYPE_INT64) return std::nullopt;
     const int64_t timestamp = static_cast<const int64_t *>(e.data)[0];
-    std::lock_guard<std::mutex> lock(tailMutex);
-    for (size_t i = tailOfFrames.size(); i-- > 0;) {
-        if (tailOfFrames[i].timestamp != timestamp) continue;
-        __android_log_print(ANDROID_LOG_INFO, kTag, "HDRTransform: frame %lld, %s", (long long)timestamp, tailOfFrames[i].tail ? "HDR master" : "stock");
-        return tailOfFrames[i].tail;
-    }
-    __android_log_print(ANDROID_LOG_INFO, kTag, "HDRTransform: frame %lld has no master colour LMT", (long long)timestamp);
-    return nullptr;
+    const int64_t id = masterColorShotId(frame);
+    if (timestamp <= 0 || id <= 0) return std::nullopt;
+    return OutputIdentity{id, timestamp, path};
+}
+void publishOutput(const MasterColorCapture &capture, CapturePath path, bool custom,
+        std::shared_ptr<const mastercolor::HdrTail> tail, MasterQuickSplit lookup = {}) {
+    if (capture.shotId <= 0 || capture.timestamp <= 0) return;
+    std::lock_guard<std::mutex> lock(outputMutex);
+    outputs.put({capture.shotId, capture.timestamp, path}, {custom, std::move(tail), std::move(lookup)});
+}
+} // namespace
+
+int64_t masterColorSensorTimestamp(void *frame) {
+    const auto id = identifyOutput(frame, CapturePath::Main);
+    return id ? id->sensor : 0;
+}
+bool masterColorQuickSplit(void *frame, MasterQuickSplit &out) {
+    const auto id = identifyOutput(frame, CapturePath::Thumbnail);
+    std::lock_guard<std::mutex> lock(outputMutex);
+    auto record = outputs.find(id);
+    if (!record || !record->lookup.family) return false;
+    out = record->lookup;
+    return true;
+}
+int masterColorPlainSplitFamily(void *frame) {
+    const auto id = identifyOutput(frame, CapturePath::Main);
+    std::lock_guard<std::mutex> lock(outputMutex);
+    auto record = outputs.find(id);
+    return record ? record->lookup.family : 0;
+}
+void masterColorSetHdrFrame(void *frame) { mainHdrFrame = identifyOutput(frame, CapturePath::Main); }
+void masterColorSetQuickHdrFrame(void *frame) {
+    const auto id = identifyOutput(frame, CapturePath::Thumbnail);
+    std::lock_guard<std::mutex> lock(outputMutex);
+    quickHdrFrame = id;
+}
+std::shared_ptr<const mastercolor::HdrTail> masterColorHdrTail(bool quick) {
+    std::lock_guard<std::mutex> lock(outputMutex);
+    auto record = outputs.find(quick ? quickHdrFrame : mainHdrFrame);
+    return record ? record->tail : nullptr;
+}
+// Only the main HDR pass owns the final container. Keep its range with the
+// same APS shot that the storage hook consumes, even across engine changes.
+double masterColorGainMapMax(double requested) {
+    constexpr double stock = 4.926114223143809;  // OPPO GainMapMax = 2.30045 stops
+    if (!mainHdrFrame || requested == 0) return stock;
+    std::lock_guard<std::mutex> lock(selectionMutex);
+    auto it = pendingPresets.find(mainHdrFrame->shot);
+    if (it == pendingPresets.end()) return stock;
+    it->second.gainMapMax = requested;
+    return requested;
 }
 
+bool masterColorHdrFrameActive(bool quick) {
+    std::lock_guard<std::mutex> lock(outputMutex);
+    auto record = outputs.find(quick ? quickHdrFrame : mainHdrFrame);
+    return record && record->custom;
+}
+
+bool masterColorActiveHdrIdentity(bool quick, int64_t &shot, int64_t &sensor) {
+    std::lock_guard<std::mutex> lock(outputMutex);
+    const auto &frame = quick ? quickHdrFrame : mainHdrFrame;
+    if (!frame) return false;
+    shot = frame->shot;
+    sensor = frame->sensor;
+    return true;
+}
 // Returns the baked directory for this capture, or "" to keep the stock LMT.
 std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, int height) {
-    if (inMaster) return {};
-    inMaster = true;
+    if (handlingMasterLutIo) return {};
+    handlingMasterLutIo = true;
     mastercolor::Key key;
     key.path = (long(width) * height < 4000000) ? mastercolor::Path::Thumbnail : mastercolor::Path::Main;
     key.cct = capture.cct;
+    if (capture.look.compare(0, 6, "adobe_") == 0) masterFilterTemperature(capture.cct, true);
     key.ccm = capture.ccm;
     key.lens = capture.lens;
     key.params = capture.params;
@@ -583,58 +757,57 @@ std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, 
     key.cameraGain = capture.cameraGain;
     if (key.path == mastercolor::Path::Main) {
         LeicaFrame frame;
-        if (leicaCaptureFrame(key, capture.bv, frame)) {
+        if (leicaCaptureFrame(capture.shotId, capture.timestamp, key, capture.bv, frame)) {
             key.ccm = frame.ccm;
             key.cameraGain = frame.gain;
             hasPoint = frame.hasPoint, awbX = frame.x, awbY = frame.y;
         } else {
-            __android_log_print(firmwareAwb ? ANDROID_LOG_ERROR : ANDROID_LOG_WARN, kTag, "capture: no ProProc pass for this frame's CCM");
+            __android_log_print(firmwareAwb ? ANDROID_LOG_ERROR : ANDROID_LOG_WARN, kTag, "capture: no ProProc pass for frame %lld", (long long)capture.shotId);
         }
     } else {
         hasPoint = previewAwbPoint(awbX, awbY);
     }
     // The firmware AWB has no point for this frame: no table, rather than one under another white.
     if (firmwareAwb && !hasPoint) {
+        publishOutput(capture, key.path, false, nullptr);
         __android_log_print(ANDROID_LOG_ERROR, kTag, "capture: %s has no firmware AWB point, stock LMT", key.look.c_str());
-        inMaster = false;
+        handlingMasterLutIo = false;
         return {};
     }
     if (firmwareAwb) {
         key.params["awb_x"] = float(awbX);
         key.params["awb_y"] = float(awbY);
     }
-    {
-        std::lock_guard<std::mutex> lock(sceneMutex);
-        if (sceneOfFrames.size() >= kSceneOfFrames) sceneOfFrames.erase(sceneOfFrames.begin());
-        sceneOfFrames.push_back({key.ccm, key.cct, key.lens});
-    }
     std::string dir = std::string(kLive) + key.name();
     bool ok = ensure(dir, key);
-    rememberTail(capture.timestamp, ok ? mastercolor::hdrTailOf(key) : nullptr);
+    const int family = ok && key.params.count("filter_base")
+            ? (key.look.compare(0, 4, "log_") == 0 ? 1 : key.look == "nikon_z8" ? 2 : 0) : 0;
+    publishOutput(capture, key.path, ok, ok ? mastercolor::hdrTailOf(key) : nullptr,
+            {family, width, height, family ? key.look : std::string{}});
     __android_log_print(ANDROID_LOG_INFO, kTag,
-                        "capture camera=%s lens=%s %dx%d look=%s tone=%.2f colour=%.2f path=%s cct=%d lux=%d blend=%d ccm=[%.4f %.4f %.4f|%.4f %.4f %.4f|%.4f %.4f %.4f] -> %s",
-                        capture.cameraId.c_str(), key.lens.c_str(), width, height, key.look.c_str(), key.toneWeight, key.colourWeight, key.path == mastercolor::Path::Main ? "main" : "thumbnail", key.cct, capture.luxIndex,
+                        "capture shot=%lld sensor=%lld camera=%s lens=%s %dx%d look=%s tone=%.2f colour=%.2f path=%s cct=%d lux=%d blend=%d ccm=[%.4f %.4f %.4f|%.4f %.4f %.4f|%.4f %.4f %.4f] -> %s",
+                        (long long)capture.shotId, (long long)capture.timestamp, capture.cameraId.c_str(), key.lens.c_str(), width, height, key.look.c_str(), key.toneWeight, key.colourWeight, key.path == mastercolor::Path::Main ? "main" : "thumbnail", key.cct, capture.luxIndex,
                         int(key.luxBlend), key.ccm[0], key.ccm[1], key.ccm[2], key.ccm[3], key.ccm[4], key.ccm[5],
                         key.ccm[6], key.ccm[7], key.ccm[8], ok ? dir.c_str() : "STOCK (bake failed)");
-    inMaster = false;
+    handlingMasterLutIo = false;
     return ok ? dir : std::string();
 }
 
 // Path hook helper: bakes a preview directory on first use (its key.bin comes from Java).
 void masterColorPreparePath(const char *path) {
-    if (inMaster || !path || std::strncmp(path, kLive, sizeof(kLive) - 1) != 0) return;
+    if (handlingMasterLutIo || !path || std::strncmp(path, kLive, sizeof(kLive) - 1) != 0) return;
     const char *rest = path + sizeof(kLive) - 1;
     const char *slash = std::strchr(rest, '/');
     if (!slash || std::strncmp(slash + 1, "LMTLut", 6) != 0) return;
     std::string dir(path, size_t(slash - path));
-    inMaster = true;
+    handlingMasterLutIo = true;
     markUsed(dir);
     bool baked = exists(dir + "/LMTLut0");
     if (!baked) {
         mastercolor::Key key;
         if (mastercolor::readKeyFile(dir + "/key.bin", key)) ensure(dir, key);
     }
-    inMaster = false;
+    handlingMasterLutIo = false;
 }
 
 // Path hook helper: serves every name inside a live directory. nullptr = leave the path alone.
@@ -656,18 +829,44 @@ const char *masterColorRemapPath(const char *path, char *buf, size_t n) {
     return buf;
 }
 
-extern "C" JNIEXPORT jdouble JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativePreviewDistance(JNIEnv *env, jclass, jbyteArray a,
-                                                                                                         jbyteArray b) {
-    auto parse = [&](jbyteArray array, mastercolor::Key &key) {
-        jsize size = env->GetArrayLength(array);
-        jbyte *bytes = env->GetByteArrayElements(array, nullptr);
-        bool ok = bytes && mastercolor::readKeyBytes(reinterpret_cast<const uint8_t *>(bytes), size_t(size), key);
-        if (bytes) env->ReleaseByteArrayElements(array, bytes, JNI_ABORT);
-        return ok;
-    };
-    mastercolor::Key ka, kb;
-    if (!engine() || !parse(a, ka) || !parse(b, kb)) return 1e9;
-    return mastercolor::previewDistance(ka, kb);
+extern "C" JNIEXPORT jfloatArray JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativePreviewNodes(
+        JNIEnv *env, jclass, jbyteArray array) {
+    std::vector<uint8_t> bytes(env->GetArrayLength(array));
+    env->GetByteArrayRegion(array, 0, bytes.size(), reinterpret_cast<jbyte *>(bytes.data()));
+    mastercolor::Key key;
+    std::vector<float> nodes;
+    if (!ensureMasterColorEngineReady() || !mastercolor::readKeyBytes(bytes.data(), bytes.size(), key)
+            || !mastercolor::previewSamples(key, nodes)) return nullptr;
+    jfloatArray out = env->NewFloatArray(nodes.size());
+    if (out && !nodes.empty()) env->SetFloatArrayRegion(out, 0, nodes.size(), nodes.data());
+    return out;
+}
+
+namespace {
+std::atomic<bool> captureAcceleration{true};
+std::atomic<int> imageQuality{1};
+}
+
+extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativeSetCaptureOptions(
+        JNIEnv *, jclass, jboolean accelerated, jint quality) {
+    captureAcceleration.store(accelerated);
+    imageQuality.store(quality);
+}
+
+bool masterCaptureAccelerated() {
+    return captureAcceleration.load() && masterColorMasterMode();
+}
+
+int masterImageQuality(int balanced) {
+    switch (imageQuality.load()) {
+        case 1: return balanced;
+        case 2: return 100;
+        default: return 0;
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativeTemperature(JNIEnv *, jclass, jint kelvin) {
+    masterFilterTemperature(kelvin, false);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativeWarm(JNIEnv *env, jclass, jbyteArray array,
@@ -677,12 +876,12 @@ extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_mastercolor_MasterColor_
     mastercolor::Key key;
     const bool ok = bytes && mastercolor::readKeyBytes(reinterpret_cast<const uint8_t *>(bytes), size_t(size), key);
     if (bytes) env->ReleaseByteArrayElements(array, bytes, JNI_ABORT);
-    if (engine() && ok) mastercolor::warmLook(key, background != JNI_FALSE);
+    if (ensureMasterColorEngineReady() && ok) mastercolor::warmLook(key, background != JNI_FALSE);
 }
 
 extern "C" JNIEXPORT jintArray JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativeSolveAwbPreview(
     JNIEnv *env, jclass, jbyteArray keyBytes, jfloatArray samples, jbyteArray aecFrameInfo) {
-    if (!engine() || !keyBytes || !samples) return nullptr;
+    if (!ensureMasterColorEngineReady() || !keyBytes || !samples) return nullptr;
     jsize kSize = env->GetArrayLength(keyBytes);
     jbyte *kData = env->GetByteArrayElements(keyBytes, nullptr);
     mastercolor::Key key;

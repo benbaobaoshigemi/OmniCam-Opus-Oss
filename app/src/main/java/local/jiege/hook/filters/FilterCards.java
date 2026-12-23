@@ -1,9 +1,6 @@
 package local.jiege.hook.filters;
 
 import android.content.res.Resources;
-import android.graphics.drawable.GradientDrawable;
-import android.view.View;
-import android.view.ViewGroup;
 import android.widget.TextView;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -25,17 +22,14 @@ public final class FilterCards {
 
     /** Default filter's card in photo ("common"), portrait and (with its palette on) 哈苏超清 mode; it gets the same card as 清透/琥珀. */
     private static final String STANDARD = "default";
-    /** The card's label gradient for "default": white to light grey. */
-    private static final int[] WHITE_LABEL = {0xFFFFFFFF, 0xFFB9B9B9};
-
     /**
-     * White label card text for a filter of the card's mode, from that mode's filter catalog
+     * Label category for a filter of the card's mode, from that mode's filter catalog
      * (normal or master), or null. The card keeps the title it was given.
      */
-    private static String catalogLabel(Object model, String type) {
+    private static FilterEntry.Category catalogCategory(Object model, String type) {
         String mode = ModeName.of(model);
         FilterEntry entry = FilterCore.get(FilterScope.ofMode(mode)).find(type);
-        return entry == null ? null : entry.label;
+        return entry == null || entry.label == null ? null : entry.category;
     }
 
     /** Cards drawn in the X10 style: 清透, 琥珀, 标准 in photo, portrait and 哈苏超清 mode, registered label cards. */
@@ -43,7 +37,7 @@ public final class FilterCards {
         Object model = Symbols.get().get("Card.mode", manager);
         if (model == null) return false;
         String type = filterType(model);
-        return hasProLabel(model) || TYPES[0].equals(type) || TYPES[1].equals(type) || catalogLabel(model, type) != null
+        return masterSource.get(manager) != null || hasProLabel(model) || TYPES[0].equals(type) || TYPES[1].equals(type) || catalogCategory(model, type) != null
                 || (STANDARD.equals(type) && isStandardCardMode(model));
     }
 
@@ -69,7 +63,7 @@ public final class FilterCards {
         if (model == null) return null;
         final String type = filterType(model);
         // The card shows the label card only for its own film types; lay the card out as one of them.
-        final String nativeType = hasProLabel(model) || TYPES[0].equals(type) || STANDARD.equals(type) || catalogLabel(model, type) != null ? "fuji-proNegHi.bin"
+        final String nativeType = masterSource.get(manager) != null || hasProLabel(model) || TYPES[0].equals(type) || STANDARD.equals(type) || catalogCategory(model, type) != null ? "fuji-proNegHi.bin"
                 : TYPES[1].equals(type) ? "ccd_base_warm.bin" : null;
         if (nativeType == null) return null;
 
@@ -109,100 +103,58 @@ public final class FilterCards {
         if (hook != null) hook.unhook();
     }
 
-    /**
-     * The card's two text views: the title is the one inflated as effect_style_filter_hint, the
-     * label the other one (created in code).
-     */
-    public static TextView[] cardTexts(Object manager) throws Throwable {
-        TextView title = null, label = null;
-        for (java.lang.reflect.Field field : Symbols.get().<java.lang.reflect.Field>all("Card.texts")) {
-            TextView view = (TextView) field.get(manager);
-            if (view == null) continue;
-            boolean isTitle = false;
-            try {
-                isTitle = view.getId() > 0 && "effect_style_filter_hint".equals(view.getResources().getResourceEntryName(view.getId()));
-            } catch (Resources.NotFoundException notNamed) {
-                // a view without a resource name is the label
-            }
-            if (isTitle) title = view;
-            else label = view;
-        }
-        return new TextView[] {title, label};
+    public record Content(String title, String label, FilterEntry.Category category) {}
+
+    public interface Source {
+        Content get(Object manager) throws Throwable;
+    }
+
+    private static Source masterSource = manager -> null;
+
+    public static void setMasterSource(Source source) {
+        masterSource = source;
+    }
+
+    public static boolean refreshMaster(Object manager) throws Throwable {
+        Content content = masterSource.get(manager);
+        if (content == null) return false;
+        new FilterCardView(manager).bind(content.title(), content.label(), FilterCardView.Style.MASTER_LOOK, content.category());
+        return true;
     }
 
     private static void restoreLabels(Object manager) throws Throwable {
-        TextView[] texts = cardTexts(manager);
-        TextView title = texts[0];
-        TextView label = texts[1];
-        if (title == null || label == null) return;
-        Resources resources = title.getResources();
+        if (refreshMaster(manager)) return;
+        FilterCardView card = new FilterCardView(manager);
         Object model = Symbols.get().get("Card.mode", manager);
+        if (model == null || card.title == null) return;
         String type = filterType(model);
+        String name = FilterLabels.titleFor(FilterScope.ofMode(ModeName.of(model)), type);
         if (hasProLabel(model)) {
-            label.setText("Pro Preset");
-            label.setVisibility(View.VISIBLE);
-            Object labelContainer = Symbols.get().get("Card.labelBox", manager);
-            if (labelContainer instanceof View) ((View) labelContainer).setVisibility(View.VISIBLE);
-            fitCardTextWidths(title, label, labelContainer);
+            card.bind(name, "Pro Preset", FilterCardView.Style.NATIVE, null);
             return;
         }
-        String extraLabel = catalogLabel(model, type);
-        int hintId = resources.getIdentifier("camera_filter_oplus_hint", "string", "com.oplus.camera");
-        if (hintId == 0) throw new IllegalStateException("Missing native X10 filter label resources");
-        if (!STANDARD.equals(type) && extraLabel == null) {  // 标准 and registered cards keep their title
-            int titleId = resources.getIdentifier(TYPES[0].equals(type)
-                    ? "camera_filter_oplus_qing_tou" : "camera_filter_oplus_hu_po", "string", "com.oplus.camera");
-            if (titleId == 0) throw new IllegalStateException("Missing native X10 filter label resources");
-            title.setText(titleId);
+        if (!usesLabelCard(manager)) {
+            if (name != null) card.bind(name, null, FilterCardView.Style.NATIVE, null);
+            return;
         }
-        if (extraLabel != null) label.setText(extraLabel);
-        else label.setText(hintId);
-        // The borrowed film type brought its coloured label; 原生质感 uses the white "default" label.
-        whiteLabel(label);
-        Object labelContainer = Symbols.get().get("Card.labelBox", manager);
-        if (labelContainer instanceof View) whiteLabel((View) labelContainer);
-
-        fitCardTextWidths(title, label, labelContainer);
-    }
-
-    /** Expand the existing card to fit the final title and category label. */
-    public static void fitCardTextWidths(Object manager) throws Throwable {
-        TextView[] texts = cardTexts(manager);
-        if (texts[0] == null || texts[1] == null) return;
-        fitCardTextWidths(texts[0], texts[1], Symbols.get().get("Card.labelBox", manager));
+        FilterEntry.Category category = catalogCategory(model, type);
+        String label = category == null ? null : category.label;
+        Resources resources = card.title.getResources();
+        if (label == null) {
+            label = resources.getString(resources.getIdentifier("camera_filter_oplus_hint", "string", "com.oplus.camera"));
+            if (!STANDARD.equals(type)) {
+                name = resources.getString(resources.getIdentifier(TYPES[0].equals(type)
+                        ? "camera_filter_oplus_qing_tou" : "camera_filter_oplus_hu_po", "string", "com.oplus.camera"));
+            }
+        }
+        card.bind(name, label, FilterCardView.Style.CATALOG, category);
     }
 
     public static void refreshCurrent() throws Throwable {
         Object manager = currentCard.get();
         if (manager == null) return;
-        TextView title = cardTexts(manager)[0];
+        TextView title = new FilterCardView(manager).title;
         if (title != null) Symbols.get().call("Card.layout", manager, title.getText().toString());
-    }
-
-    private static void fitCardTextWidths(TextView title, TextView label, Object labelContainer) {
-        int width = Math.max(
-                (int) Math.ceil(title.getPaint().measureText(title.getText().toString())) + title.getPaddingLeft() + title.getPaddingRight(),
-                (int) Math.ceil(label.getPaint().measureText(label.getText().toString())) + label.getPaddingLeft() + label.getPaddingRight());
-        ViewGroup.LayoutParams titleParams = title.getLayoutParams();
-        ViewGroup.LayoutParams labelParams = label.getLayoutParams();
-        if (titleParams != null && titleParams.width >= 0) width = Math.max(width, titleParams.width);
-        if (labelParams != null && labelParams.width >= 0) width = Math.max(width, labelParams.width);
-        if (titleParams != null) { titleParams.width = width; title.setLayoutParams(titleParams); }
-        if (labelParams != null) { labelParams.width = width; label.setLayoutParams(labelParams); }
-        if (labelContainer instanceof View) {
-            View view = (View) labelContainer;
-            ViewGroup.LayoutParams params = view.getLayoutParams();
-            if (params != null) { params.width = width; view.setLayoutParams(params); }
-        }
-    }
-
-    private static void whiteLabel(View view) {
-        GradientDrawable white = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, WHITE_LABEL);
-        if (view.getBackground() instanceof GradientDrawable) {
-            float[] radii = ((GradientDrawable) view.getBackground()).getCornerRadii();
-            if (radii != null) white.setCornerRadii(radii);
-        }
-        view.setBackground(white);
     }
 
     public static void installCamera(ClassLoader classLoader) {
@@ -225,6 +177,7 @@ public final class FilterCards {
             });
             XposedBridge.hookMethod(symbols.method("Card.layout"), new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam x) throws Throwable {
+                    FilterCardView.endMarquee(x.thisObject);
                     Object model = symbols.get("Card.mode", x.thisObject);
                     if (model != null && hasProLabel(model)) {
                         x.setObjectExtra("filter.card.custom", de.robv.android.xposed.XposedHelpers.callStaticMethod(
@@ -241,7 +194,7 @@ public final class FilterCards {
                     currentCard = new WeakReference<>(x.thisObject);
                     Object custom = x.getObjectExtra("filter.card.custom");
                     if (custom != null) symbols.set("Card.custom", x.thisObject, custom);
-                    if (usesLabelCard(x.thisObject)) restoreLabels(x.thisObject);
+                    restoreLabels(x.thisObject);
                 }
             });
             XposedBridge.log(TAG + ": master card labels installed");

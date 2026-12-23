@@ -293,6 +293,17 @@ final class MasterPresetListSync {
         });
     }
 
+    static int engineIndex(List<Object> presets, local.jiege.catalog.MasterLookCatalog filters) {
+        String selected = filters == null ? "" : local.jiege.hook.common.Settings.selectedFilter(filters);
+        int visible = CameraFilterPresets.visibleCount();
+        for (int i = 0; i < presets.size(); ++i) {
+            String key = CameraFilterPresets.key(presets.get(i));
+            if (filters != null && i >= visible) break;
+            if (selected.equals(key)) return i;
+        }
+        return -1;
+    }
+
     private static Object selectedKey, selectedSignature;
 
     /** early: relocate the stored position only; the selection record stays with the current() pass. */
@@ -318,6 +329,12 @@ final class MasterPresetListSync {
         if ("\u0000".equals(savedKey)) savedKey = null;
         if ("\u0000".equals(savedSignature)) savedSignature = null;
 
+        local.jiege.catalog.MasterLookCatalog filters = MasterFilterSync.engine();
+        if (filters != null && early) {
+            int index = engineIndex(presets, filters);
+            if (index >= 0 && stored != index) write(symbols, classLoader, position, Integer.valueOf(index));
+            return;
+        }
         if (early && (savedKey == null || savedSignature == null)) return;
         // The layout orders the list too: a changed layout moves positions like a changed filter list.
         List<String> listed = new ArrayList<>(types);

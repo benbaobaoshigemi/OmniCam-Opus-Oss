@@ -1,5 +1,6 @@
 package local.jiege.hook.watermark;
 
+import local.jiege.hook.modestate.CameraMode;
 import android.app.Activity;
 import android.content.ComponentName;
 import android.content.Context;
@@ -57,7 +58,7 @@ public final class WatermarkHooks {
         Log.guard(TAG, "stored values", () -> hookStoredValues(symbols, loader));
         Log.guard(TAG, "quick status", () -> hookQuickStatus(symbols));
         Log.guard(TAG, "write ownership", () -> hookWrites(symbols));
-        Log.guard(TAG, "mode memories", () -> hookModes(symbols));
+        CameraMode.onEnter(WatermarkHooks::enterMode);
         Log.guard(TAG, "capture state", () -> hookCapture(symbols));
         Log.guard(TAG, "settings summary", () -> hookSummary(symbols));
         Log.guard(TAG, "editor ownership", () -> hookEditor(symbols, loader));
@@ -85,12 +86,23 @@ public final class WatermarkHooks {
     }
 
     static boolean isGrMode() {
-        try { return WatermarkCore.GR.equals(store.mode()); }
+        try { return WatermarkCore.GR.equals(CameraMode.current()); }
         catch (Throwable error) { throw new IllegalStateException("Camera watermark mode unavailable", error); }
     }
 
     static String grStyle() { return grStyle; }
     static void rememberGrStyle(String style) { grStyle = style; }
+    static String selectedGrStyle() {
+        try {
+            String saved = store.savedGrStyle(grStyle);
+            if (saved != null && saved.startsWith("gr_")) {
+                grStyle = saved;
+                return saved;
+            }
+        } catch (Throwable ignored) {
+        }
+        return grStyle;
+    }
     static boolean editorIsGr() { return WatermarkCore.GR.equals(editorGroup()); }
 
     /** The group an editor result belongs to: the one that opened the editor while that request is open, else the current mode's. */
@@ -101,12 +113,12 @@ public final class WatermarkHooks {
             if (returned == 0 || SystemClock.uptimeMillis() - returned <= EDITOR_RETURN_GRACE_MS) return pinned;
             editorGroup = null;
         }
-        try { return policy().group(store.mode(), WatermarkCore.Channel.PHOTO); }
+        try { return policy().group(CameraMode.current(), WatermarkCore.Channel.PHOTO); }
         catch (Throwable error) { throw new IllegalStateException("Camera watermark mode unavailable", error); }
     }
 
     private static void pinEditor() throws Throwable {
-        editorGroup = policy().group(store.mode(), WatermarkCore.Channel.PHOTO);
+        editorGroup = policy().group(CameraMode.current(), WatermarkCore.Channel.PHOTO);
         editorReturned = 0;
     }
 
@@ -116,7 +128,7 @@ public final class WatermarkHooks {
     }
     static void receiveGrStyle(String style) throws Throwable {
         rememberGrStyle(style);
-        if (editorIsGr()) store.grStyle(style);
+        if (style.startsWith("gr_") || editorIsGr()) store.grStyle(style);
     }
 
     private static boolean grContext() {
@@ -126,7 +138,7 @@ public final class WatermarkHooks {
 
     private static String writeGroup() throws Throwable {
         EditResult edit = editing.get();
-        return edit == null ? policy().group(store.mode(), WatermarkCore.Channel.PHOTO) : edit.group;
+        return edit == null ? policy().group(CameraMode.current(), WatermarkCore.Channel.PHOTO) : edit.group;
     }
 
     private static String caller() {
@@ -170,8 +182,14 @@ public final class WatermarkHooks {
                 } else if (holds(key, CameraWatermarkStore.GR_STYLE)) {
                     Object value = param.getResult();
                     boolean gr = value != null && String.valueOf(value).startsWith("gr_");
-                    if (grContext()) param.setResult(store.grOn() ? (gr ? value : grStyle) : "");
-                    else if (gr) {
+                    if (grContext()) {
+                        if (store.grOn()) {
+                            if (gr) rememberGrStyle(String.valueOf(value));
+                            else param.setResult(selectedGrStyle());
+                        } else {
+                            param.setResult("");
+                        }
+                    } else if (gr) {
                         String backup = store.value(CameraWatermarkStore.GR_BACKUP, "");
                         param.setResult(backup.startsWith("gr_") ? "" : backup);
                     }
@@ -247,9 +265,15 @@ public final class WatermarkHooks {
                 if (photo == null && !gr) return;
                 boolean grOwner = WatermarkCore.GR.equals(writeGroup());
                 if (photo != null) Log.i(TAG, "DBG write " + photo + "=" + (param.args.length > 1 ? param.args[1] : "<remove>")
-                    + " group=" + writeGroup() + " owner=" + store.owner() + " mode=" + store.mode() + " editing=" + (editing.get() != null)
+                    + " group=" + writeGroup() + " owner=" + store.owner() + " mode=" + CameraMode.current() + " editing=" + (editing.get() != null)
                     + " thread=" + Thread.currentThread().getName() + " " + caller());
                 if (grOwner ? photo != null : gr) { param.setResult(null); return; }
+                if (gr && holds(key, CameraWatermarkStore.GR_STYLE) && param.args.length > 1
+                        && param.args[1] instanceof String && ((String) param.args[1]).startsWith("gr_")) {
+                    String style = (String) param.args[1];
+                    rememberGrStyle(style);
+                    store.saveGrStyleMemory(style);
+                }
                 EditResult edit = editing.get();
                 if (photo != null && edit != null && edit.state != null) {
                     Object value = param.args.length > 1 ? param.args[1]
@@ -266,17 +290,11 @@ public final class WatermarkHooks {
         XposedBridge.hookMethod(symbols.method("DataManager.remove"), write);
     }
 
-    private static void hookModes(Symbols symbols) {
-        XposedBridge.hookMethod(symbols.method("ModeSwitch.switch"), new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                String to = (String) param.args[1];
-                if (to == null || to.isEmpty() || WatermarkCore.GR.equals(to)) return;
-                synchronized (store) {
-                    Log.i(TAG, "DBG switch " + param.args[0] + "->" + to + " owner=" + store.owner() + " live=" + store.live().style);
-                    WatermarkCore.activate(store, policy().group(to, WatermarkCore.Channel.PHOTO));
-                }
-            }
-        });
+    private static void enterMode(String mode) throws Throwable {
+        if (WatermarkCore.GR.equals(mode)) return;
+        synchronized (store) {
+            WatermarkCore.activate(store, policy().group(mode, WatermarkCore.Channel.PHOTO));
+        }
     }
 
     private static void hookCapture(Symbols symbols) {
@@ -346,7 +364,7 @@ public final class WatermarkHooks {
                 state = group.equals(store.owner()) ? live : store.read(group);
                 if (state == null) state = new WatermarkCore.State("", "", false, "off");
             }
-            Log.i(TAG, "DBG beginEdit group=" + group + " owner=" + store.owner() + " mode=" + store.mode() + " pinned=" + editorGroup + " live=" + live.style + " state=" + (state == null ? "null" : state.style));
+            Log.i(TAG, "DBG beginEdit group=" + group + " owner=" + store.owner() + " mode=" + CameraMode.current() + " pinned=" + editorGroup + " live=" + live.style + " state=" + (state == null ? "null" : state.style));
             editing.set(new EditResult(group, state));
         }
     }

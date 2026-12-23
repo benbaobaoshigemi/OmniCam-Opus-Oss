@@ -5,6 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -62,6 +65,8 @@ internal enum class SubPage(val title: String) {
     LOOK_ADOBE("Adobe 色彩"),
     LOOK_TONEMAP("色调映射"),
     LOOK_LOG("LOG"),
+    LOOK_LEICA("LeicaLooks"),
+    LOOK_NIKON("尼康云创"),
     SOFT_LIGHT("光学柔光模拟"),
     OPTICAL_VIGNETTE("光学暗角模拟"),
     KEY_MODE("启动模式"),
@@ -106,11 +111,18 @@ private val NoOpNestedScroll = object : NestedScrollConnection {}
 abstract class OmniHostActivity : ComponentActivity() {
     @Composable
     internal abstract fun Page(dark: Boolean, store: SettingsStore)
+    private val store by lazy { SettingsStore(this) }
+
+    override fun onResume() {
+        super.onResume()
+        lifecycleScope.launch(Dispatchers.IO) { MasterLookCards.pull(this@OmniHostActivity, store) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        val store = SettingsStore(this)
+        LookRecipes.FILM.publish(this, store)
+        LookRecipes.X100VI.publish(this, store)
         setContent {
             val dark = isSystemInDarkTheme()
             SideEffect {
@@ -261,25 +273,29 @@ private fun SettingsRoot(
                         listState = tabListStates[tab],
                         onOpenLog = { openSubPage(SubPage.LOG) },
                     )
-                    TAB_COLOR -> MasterLookScreen(
-                        contentPadding = contentPadding,
-                        nestedScroll = NoOpNestedScroll,
-                        overscrollEffect = overscroll,
-                        listState = tabListStates[tab],
-                        store = store,
-                        onOpenCategory = { cat ->
-                            openSubPage(
-                                when (cat) {
-                                    LookCategory.OPPO -> SubPage.LOOK_OPPO
-                                    LookCategory.CAMERA -> SubPage.LOOK_CAMERA
-                                    LookCategory.FILM -> SubPage.LOOK_FILM
-                                    LookCategory.ADOBE -> SubPage.LOOK_ADOBE
-                                    LookCategory.TONEMAP -> SubPage.LOOK_TONEMAP
-                                    LookCategory.LOG -> SubPage.LOOK_LOG
-                                },
-                            )
-                        },
-                    )
+                    TAB_COLOR -> key(MasterLookCards.revision.intValue) {
+                        MasterLookScreen(
+                            contentPadding = contentPadding,
+                            nestedScroll = NoOpNestedScroll,
+                            overscrollEffect = overscroll,
+                            listState = tabListStates[tab],
+                            store = store,
+                            onOpenCategory = { cat ->
+                                openSubPage(
+                                    when (cat) {
+                                        LookCategory.OPPO -> SubPage.LOOK_OPPO
+                                        LookCategory.CAMERA -> SubPage.LOOK_CAMERA
+                                        LookCategory.FILM -> SubPage.LOOK_FILM
+                                        LookCategory.ADOBE -> SubPage.LOOK_ADOBE
+                                        LookCategory.TONEMAP -> SubPage.LOOK_TONEMAP
+                                        LookCategory.LOG -> SubPage.LOOK_LOG
+                                        LookCategory.LEICA_LOOKS -> SubPage.LOOK_LEICA
+                                        LookCategory.NIKON -> SubPage.LOOK_NIKON
+                                    },
+                                )
+                            },
+                        )
+                    }
                     TAB_FILTER -> MasterFilterScreen(
                         contentPadding = contentPadding,
                         nestedScroll = NoOpNestedScroll,
@@ -385,10 +401,10 @@ private fun SecondaryRoot(
                             UiIcon(imageVector = CouiIcons.Filled.Add, modifier = Modifier.size(20.dp))
                         }
                     }
-                    if (subPage == SubPage.LOOK_LOG) {
+                    if (subPage in listOf(SubPage.LOOK_LOG, SubPage.LOOK_LEICA, SubPage.LOOK_NIKON)) {
                         CouiTopIconAction(
                             onClick = { logActions.importTrigger++ },
-                            contentDescription = "导入 LUT",
+                            contentDescription = if (subPage == SubPage.LOOK_NIKON) "导入 NP3" else "导入 LUT",
                         ) {
                             UiIcon(imageVector = CouiIcons.Filled.Add, modifier = Modifier.size(20.dp))
                         }
@@ -415,102 +431,107 @@ private fun SecondaryRoot(
                     },
                 ),
         ) {
-            if (showRecipeList) RecipeListScreen(
-                contentPadding = contentPadding,
-                nestedScroll = NoOpNestedScroll,
-                overscrollEffect = overscroll,
-                listState = listState,
-                store = store,
-                recipes = recipes!!,
-                actions = recipeActions,
-            ) else when (subPage) {
-                SubPage.LOG -> LogScreen(
-                    contentPadding = contentPadding,
-                    nestedScroll = NoOpNestedScroll,
-                    overscrollEffect = overscroll,
-                    listState = listState,
-                )
-                SubPage.LOOK_OPPO -> OppoLookScreen(
+            key(if (recipes != null || subPage == SubPage.LOOK_CAMERA || subPage == SubPage.LOOK_ADOBE ||
+                subPage in listOf(SubPage.LOOK_LOG, SubPage.LOOK_LEICA, SubPage.LOOK_NIKON)) MasterLookCards.revision.intValue else 0) {
+                if (showRecipeList) RecipeListScreen(
                     contentPadding = contentPadding,
                     nestedScroll = NoOpNestedScroll,
                     overscrollEffect = overscroll,
                     listState = listState,
                     store = store,
-                )
-                SubPage.LOOK_CAMERA -> CameraLookScreen(
-                    contentPadding = contentPadding,
-                    nestedScroll = NoOpNestedScroll,
-                    overscrollEffect = overscroll,
-                    listState = listState,
-                    store = store,
-                    tabBrand = cameraBrand,
-                    onTabBrandChange = { cameraBrand = it },
-                )
-                SubPage.LOOK_FILM -> FilmLookScreen(
-                    contentPadding = contentPadding,
-                    nestedScroll = NoOpNestedScroll,
-                    overscrollEffect = overscroll,
-                    listState = listState,
-                    store = store,
-                )
-                SubPage.LOOK_ADOBE -> AdobeLookScreen(
-                    contentPadding = contentPadding,
-                    nestedScroll = NoOpNestedScroll,
-                    overscrollEffect = overscroll,
-                    listState = listState,
-                    store = store,
-                )
-                SubPage.LOOK_TONEMAP -> ToneMapLookScreen(
-                    contentPadding = contentPadding,
-                    nestedScroll = NoOpNestedScroll,
-                    overscrollEffect = overscroll,
-                    listState = listState,
-                    store = store,
-                )
-                SubPage.LOOK_LOG -> LogLookScreen(
-                    contentPadding = contentPadding,
-                    nestedScroll = NoOpNestedScroll,
-                    overscrollEffect = overscroll,
-                    listState = listState,
-                    store = store,
-                    actions = logActions,
-                )
-                SubPage.SOFT_LIGHT -> SoftLightScreen(
-                    contentPadding = contentPadding,
-                    nestedScroll = NoOpNestedScroll,
-                    overscrollEffect = overscroll,
-                    store = store,
-                    listState = listState,
-                )
-                SubPage.OPTICAL_VIGNETTE -> OpticalVignetteScreen(
-                    contentPadding = contentPadding,
-                    nestedScroll = NoOpNestedScroll,
-                    overscrollEffect = overscroll,
-                    store = store,
-                    listState = listState,
-                )
-                SubPage.KEY_MODE -> KeyLaunchModeScreen(
-                    contentPadding = contentPadding,
-                    nestedScroll = NoOpNestedScroll,
-                    overscrollEffect = overscroll,
-                    store = store,
-                    listState = listState,
-                )
-                SubPage.WATERMARK_MODES -> WatermarkModesScreen(
-                    contentPadding = contentPadding,
-                    nestedScroll = NoOpNestedScroll,
-                    overscrollEffect = overscroll,
-                    store = store,
-                    listState = listState,
-                )
-                SubPage.MODEL_PRESETS -> ModelPresetScreen(
-                    contentPadding = contentPadding,
-                    nestedScroll = NoOpNestedScroll,
-                    overscrollEffect = overscroll,
-                    store = store,
-                    actions = presetActions,
-                    listState = listState,
-                )
+                    recipes = recipes!!,
+                    actions = recipeActions,
+                ) else when (subPage) {
+                    SubPage.LOG -> LogScreen(
+                        contentPadding = contentPadding,
+                        nestedScroll = NoOpNestedScroll,
+                        overscrollEffect = overscroll,
+                        listState = listState,
+                    )
+                    SubPage.LOOK_OPPO -> OppoLookScreen(
+                        contentPadding = contentPadding,
+                        nestedScroll = NoOpNestedScroll,
+                        overscrollEffect = overscroll,
+                        listState = listState,
+                        store = store,
+                    )
+                    SubPage.LOOK_CAMERA -> CameraLookScreen(
+                        contentPadding = contentPadding,
+                        nestedScroll = NoOpNestedScroll,
+                        overscrollEffect = overscroll,
+                        listState = listState,
+                        store = store,
+                        tabBrand = cameraBrand,
+                        onTabBrandChange = { cameraBrand = it },
+                    )
+                    SubPage.LOOK_FILM -> FilmLookScreen(
+                        contentPadding = contentPadding,
+                        nestedScroll = NoOpNestedScroll,
+                        overscrollEffect = overscroll,
+                        listState = listState,
+                        store = store,
+                    )
+                    SubPage.LOOK_ADOBE -> AdobeLookScreen(
+                        contentPadding = contentPadding,
+                        nestedScroll = NoOpNestedScroll,
+                        overscrollEffect = overscroll,
+                        listState = listState,
+                        store = store,
+                    )
+                    SubPage.LOOK_TONEMAP -> ToneMapLookScreen(
+                        contentPadding = contentPadding,
+                        nestedScroll = NoOpNestedScroll,
+                        overscrollEffect = overscroll,
+                        listState = listState,
+                        store = store,
+                    )
+                    SubPage.LOOK_NIKON -> NikonScreen(contentPadding, NoOpNestedScroll, overscroll, listState, store, logActions)
+                    SubPage.LOOK_LOG, SubPage.LOOK_LEICA -> LogLookScreen(
+                        engine = if (subPage == SubPage.LOOK_LEICA) local.jiege.settings.LogStyle.LEICA else local.jiege.settings.LogStyle.INDEX,
+                        contentPadding = contentPadding,
+                        nestedScroll = NoOpNestedScroll,
+                        overscrollEffect = overscroll,
+                        listState = listState,
+                        store = store,
+                        actions = logActions,
+                    )
+                    SubPage.SOFT_LIGHT -> SoftLightScreen(
+                        contentPadding = contentPadding,
+                        nestedScroll = NoOpNestedScroll,
+                        overscrollEffect = overscroll,
+                        store = store,
+                        listState = listState,
+                    )
+                    SubPage.OPTICAL_VIGNETTE -> OpticalVignetteScreen(
+                        contentPadding = contentPadding,
+                        nestedScroll = NoOpNestedScroll,
+                        overscrollEffect = overscroll,
+                        store = store,
+                        listState = listState,
+                    )
+                    SubPage.KEY_MODE -> KeyLaunchModeScreen(
+                        contentPadding = contentPadding,
+                        nestedScroll = NoOpNestedScroll,
+                        overscrollEffect = overscroll,
+                        store = store,
+                        listState = listState,
+                    )
+                    SubPage.WATERMARK_MODES -> WatermarkModesScreen(
+                        contentPadding = contentPadding,
+                        nestedScroll = NoOpNestedScroll,
+                        overscrollEffect = overscroll,
+                        store = store,
+                        listState = listState,
+                    )
+                    SubPage.MODEL_PRESETS -> ModelPresetScreen(
+                        contentPadding = contentPadding,
+                        nestedScroll = NoOpNestedScroll,
+                        overscrollEffect = overscroll,
+                        store = store,
+                        actions = presetActions,
+                        listState = listState,
+                    )
+                }
             }
         }
     }

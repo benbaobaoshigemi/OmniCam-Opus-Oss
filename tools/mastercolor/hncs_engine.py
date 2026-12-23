@@ -1,11 +1,7 @@
-"""Hasselblad HNCS (Phocus 4.1.1 LUTTable100MP3 + HDR FilmCurve + presets) reference engine.
+"""Hasselblad HNCS (Phocus 4.1.1 LUTTableX2D100C + HDR FilmCurve + presets) reference engine.
 
-Per 64^3 node h (master BasicTone input: Display P3 encoded with ISP IPE gamma):
-  inverse IPE gamma -> scene-linear P3 -> x K -> XYZ D50 -> HasselbladRGB -> BT.601 YCbCr
-  -> Phocus 2D colour map at CCT -> HDR FilmCurve (normalized [0..49.261x]) -> CGammaFilter CIE L*
-  -> preset tone/gradation & SelectiveColor saturation (Nature / Saturated / Extra contrast / Lighten)
-  -> inverse L* -> HighlightStrength(50, 50) -> Display P3 linear -> C1 highlight shoulder & P3 gamut protection
-  -> HLG OETF per channel (HDRTransform master dark rendition).
+ColorCorrect uses white-balanced X2D RGB for the neutral weight and transformed Y for the shadow weight.
+Capture carries the shared result over HLG. SDR and HDR apply their own film curves before mapping to P3.
 """
 import json
 import math
@@ -96,11 +92,10 @@ XYZ_D50_TO_HASS = np.array([
 ], dtype=np.float64)
 HASS_TO_XYZ_D50 = np.linalg.inv(XYZ_D50_TO_HASS)
 
-_KR, _KG, _KB = 0.2989, 0.5866, 0.1145
 RGB_TO_YCC = np.array([
-    [_KR, _KG, _KB],
-    [-_KR / (2.0 * (1.0 - _KB)), -_KG / (2.0 * (1.0 - _KB)), 0.5],
-    [0.5, -_KG / (2.0 * (1.0 - _KR)), -_KB / (2.0 * (1.0 - _KR))],
+    [0.2989, 0.5866, 0.1145],
+    [-0.1687, -0.3312, 0.5],
+    [0.5, -0.4183, -0.0816],
 ], dtype=np.float64)
 YCC_TO_RGB = np.linalg.inv(RGB_TO_YCC)
 
@@ -111,11 +106,9 @@ HASS_TO_P3 = XYZ_TO_P3 @ cat(D50, D65) @ HASS_TO_XYZ_D50
 HDR_MAX_GAIN = 10000.0 / 203.0
 GAMMA_HASS = 563.0 / 256.0
 HDR_RGB_LIMIT = HDR_MAX_GAIN ** (1.0 / GAMMA_HASS)
-# Phocus CColorCorrect (0x180a0c7b0 / 0x180a0d9b0): near-neutral & shadow desaturation on HasselbladRGB [0, HDR_MAX_GAIN].
-CC_GRAY_LOW = 0.005
-CC_GRAY_HIGH = 0.07
+# Phocus 4.1.1 CColorCorrect (0x180a0d9b0): gray_w disabled ([rbx+0xe0]=0), shadow weight from transformed Y.
 CC_DARK_DROP = 0.123
-CC_DARK_LUMA_LIMIT = 15500.0 / 65535.0
+CC_DARK_LUMA_LIMIT = 5627.459201214812 / 65535.0
 
 FLAG_COMPANDING_GAMMA = 1 << 0
 FLAG_IS_REPRODUCTION = 1 << 1
@@ -290,20 +283,8 @@ def hlg_oetf(e):
     return np.where(e <= 1.0 / 12.0, np.sqrt(3.0 * e), a * np.log(np.maximum(12.0 * e - b, 1e-12)) + c)
 
 
-def pull_to_p3_gamut(rgb, max_val=1.0):
-    y = np.sum(rgb * P3_LUMA, axis=-1, keepdims=True)
-    mn = np.min(rgb, axis=-1, keepdims=True)
-    neg_scale = np.where(mn < 0.0, y / np.maximum(y - mn, 1e-12), 1.0)
-    rgb = y + (rgb - y) * neg_scale
-    mx = np.max(rgb, axis=-1, keepdims=True)
-    hi_scale = np.where(mx > max_val, np.maximum(max_val - y, 0.0) / np.maximum(mx - y, 1e-12), 1.0)
-    rgb = y + (rgb - y) * hi_scale
-    rgb = np.where(y <= 0.0, 0.0, np.where(y >= max_val, max_val, rgb))
-    return np.clip(rgb, 0.0, max_val)
-
-
 # ---- HNCS assets ----
-_raw = (ASSETS / "LUTTable100MP3.hncs").read_bytes()
+_raw = (DATA / "LUTTableX2D100C.hncs").read_bytes()
 assert _raw[:8] == b"HNCSMAP1"
 _hl = struct.unpack("<i", _raw[8:12])[0]
 HEADER = json.loads(_raw[12:12 + _hl])
@@ -444,7 +425,7 @@ def temp_tint_to_xyz_robertson(temp, tint):
 MATRICES = sorted((m["temperature"], _values(m)) for m in HEADER["matrices"])
 TABLES = sorted((t["temperature"], _values(t)) for t in HEADER["tables"] if t["intent"] == "standard")
 REPRO_TABLES = sorted((t["temperature"], _values(t)) for t in HEADER["tables"] if t["intent"] == "reproduction")
-CM = np.array(json.loads((ASSETS / "x2d_ii_100c_calibration.json").read_text())["colorMatrix1"]).reshape(3, 3)
+CM = X2D_CM1
 FILM = load_hcurve(6)
 FILM_REPRO = load_hcurve(7)
 FILM_OLD = build_fc0_perceptual()
@@ -495,6 +476,10 @@ def phocus_gain_to_temp_tint(gain):
     return xyz_to_temp_tint_robertson(M_PHOCUS_CAM_TO_XYZ @ n)
 
 
+TRANSPORT_SCALE = 11.0 / (3.0 - 1.0 / HDR_MAX_GAIN)
+TRANSPORT_SLOPE = 1.0 - TRANSPORT_SCALE / HDR_MAX_GAIN
+
+
 class Engine:
     def __init__(
         self,
@@ -503,16 +488,18 @@ class Engine:
         tables=TABLES,
         companding_gamma=False,
         is_reproduction=False,
+        apply_hs=True,
         sat_scale=1.0,
         contrast=0.0,
         gamma=1.0,
         gradation=None,
         k=None,
     ):
-        self.cct = float(cct)
+        self.cct = int(cct)
         self.film = np.asarray(film, dtype=np.float64)
         self.companding_gamma = bool(companding_gamma)
         self.is_reproduction = bool(is_reproduction)
+        self.apply_hs = bool(apply_hs)
         self.sat_scale = float(sat_scale)
         self.contrast = float(contrast)
         self.gamma = float(gamma)
@@ -557,6 +544,7 @@ class Engine:
             tables=sorted(tables, key=lambda x: x[0]),
             companding_gamma=bool(flags & FLAG_COMPANDING_GAMMA),
             is_reproduction=bool(flags & FLAG_IS_REPRODUCTION),
+            apply_hs=bool(flags & FLAG_HIGHLIGHT_STRENGTH),
             sat_scale=sat_scale,
             contrast=contrast,
             gamma=gamma,
@@ -566,9 +554,9 @@ class Engine:
 
     def _colormap(self, rgb):
         rgb = np.clip(np.asarray(rgb, dtype=np.float64), 0.0, HDR_MAX_GAIN)
-        ycc = rgb @ RGB_TO_YCC.T
+        ycc = rgb @ (RGB_TO_YCC @ self.cam_to_hass).T
         y = ycc[..., 0]
-        ok = y > 1e-6
+        ok = y > 0
         safe = np.where(ok, y, 1.0)
         pos = GRID["divFactor"] * ycc[..., 1:] / safe[..., None] - np.array([GRID["cbStart"], GRID["crStart"]])
         pos = np.clip(pos, 0, [GW - 1, GH - 1])
@@ -579,55 +567,55 @@ class Engine:
         r0 = t[y0, x0] * (1 - f[..., :1]) + t[y0, x0 + 1] * f[..., :1]
         r1 = t[y0 + 1, x0] * (1 - f[..., :1]) + t[y0 + 1, x0 + 1] * f[..., :1]
         mapped = r0 * (1 - f[..., 1:]) + r1 * f[..., 1:]
-        mean = np.mean(rgb, axis=-1)
-        safe_mean = np.where(mean > 1e-12, mean, 1.0)
-        sat = np.where(mean > 1e-12, np.max(np.abs(rgb - mean[..., None]), axis=-1) / safe_mean, 0.0)
-        gray_w = np.where(
-            sat < CC_GRAY_HIGH,
-            (sat - CC_GRAY_LOW) / (CC_GRAY_HIGH - CC_GRAY_LOW),
-            1.0,
-        )
         t_dark = np.maximum(1.0 - y / CC_DARK_LUMA_LIMIT, 0.0)
-        dark_w = 1.0 - CC_DARK_DROP * t_dark * t_dark
-        w = np.maximum(0.0, np.minimum(gray_w, dark_w))
+        w = np.maximum(0.0, 1.0 - CC_DARK_DROP * t_dark * t_dark)
         chroma = mapped * (y * w)[..., None] / GRID["divFactor"]
-        out = np.concatenate([y[..., None], chroma], -1) @ YCC_TO_RGB.T
-        return np.clip(np.where(ok[..., None], out, rgb), 0.0, HDR_MAX_GAIN)
+        out = y[..., None] + chroma @ YCC_TO_RGB[:, 1:].T
+        return np.clip(np.where(ok[..., None], out, 0.0), 0.0, HDR_MAX_GAIN)
 
-    def _p3_hdr(self, x2d_wb_scaled):
-        hass = self._colormap(np.asarray(x2d_wb_scaled, dtype=np.float64) @ self.cam_to_hass.T)
-        hdr_norm = eval_1d(self.hdr_film, hass / HDR_MAX_GAIN)
-        perc = np.clip(fwd_lstar(hdr_norm * HDR_MAX_GAIN) / HDR_RGB_LIMIT, 0.0, 1.0)
-        if self.gradation is not None or self.gamma != 1.0 or self.contrast != 0.0:
-            x_sc = np.clip(perc * HDR_RGB_LIMIT, 0.0, HDR_RGB_LIMIT)
+    def _adjust(self, linear, limit):
+        curve = self.gradation is not None or self.gamma != 1.0 or self.contrast != 0.0
+        if not curve and self.sat_scale == 1.0:
+            return linear
+        base = np.clip(fwd_lstar(linear), 0, limit)
+        rgb = base / limit
+        if curve:
             if self.gradation is not None:
-                y_sc = np.where(x_sc <= 1.0, eval_1d(self.gradation, x_sc), x_sc)
+                adjusted = np.where(base <= 1, eval_1d(self.gradation, base), base)
             else:
-                g = np.power(np.maximum(x_sc, 0.0), 1.0 / self.gamma)
-                y_sc = g + 0.5 * self.contrast * contrast_s6(g)
-            curved = np.clip(y_sc / HDR_RGB_LIMIT, 0.0, 1.0)
-            perc = recover_hue(perc, curved)
+                g = base ** (1 / self.gamma)
+                adjusted = g + 0.5 * self.contrast * contrast_s6(g)
+            rgb = recover_hue(rgb, np.clip(adjusted / limit, 0, 1))
         if self.sat_scale != 1.0:
-            hsl = _rgb2hsl(perc)
-            hsl[..., 1] = np.clip(hsl[..., 1] * self.sat_scale, 0.0, 1.0)
-            perc = _hsl2rgb(hsl)
-        lin_hdr = inv_lstar(perc * HDR_RGB_LIMIT) / HDR_MAX_GAIN
-        return (lin_hdr * HDR_MAX_GAIN) @ HASS_TO_P3.T
+            hsl = _rgb2hsl(rgb)
+            hsl[..., 1] = np.clip(hsl[..., 1] * self.sat_scale, 0, 1)
+            rgb = _hsl2rgb(hsl)
+        return inv_lstar(rgb * limit)
+
+    def _sdr(self, hass):
+        if self.is_reproduction:
+            linear = np.clip(hass, 0.0, 1.0)
+        else:
+            encoded = eval_1d(self.film, hass)
+            linear = encoded ** GAMMA_HASS if self.companding_gamma else inv_lstar(encoded)
+        return np.clip(self._adjust(linear, 1.0) @ HASS_TO_P3.T, 0.0, 1.0)
+
+    def split(self, master):
+        """Decoded capture signal to linear Display P3 SDR and HDR."""
+        hass = TRANSPORT_SCALE * master / (1.0 - TRANSPORT_SLOPE * master)
+        hdr = eval_1d(self.hdr_film, hass / HDR_MAX_GAIN)
+        if self.apply_hs:
+            hdr = apply_highlight_strength(hdr)
+        hdr = self._adjust(hdr * HDR_MAX_GAIN, HDR_RGB_LIMIT)
+        return self._sdr(hass), np.clip(hdr @ HASS_TO_P3.T, 0.0, HNCS_HDR_PEAK)
 
     def render_hdr(self, x2d_wb_scaled):
-        """White-balanced X2D sensor RGB (exposure-scaled by GREY_SCENE * k) -> HLG-encoded HDR in [0, 1]."""
-        return hlg_oetf(pull_to_p3_gamut(self._p3_hdr(x2d_wb_scaled), HNCS_HDR_PEAK) / HNCS_HDR_PEAK)
+        """HLG transport of ColorCorrect output for the capture tail."""
+        hass = self._colormap(x2d_wb_scaled)
+        return hlg_oetf(hass / (TRANSPORT_SCALE + TRANSPORT_SLOPE * hass))
 
     def render(self, x2d_wb_scaled):
-        """White-balanced X2D sensor RGB (exposure-scaled by GREY_SCENE * k) -> display-linear P3 in [0, 1]."""
-        p3_hdr = self._p3_hdr(x2d_wb_scaled)
-        y = np.sum(p3_hdr * P3_LUMA, axis=-1, keepdims=True)
-        mn = np.min(p3_hdr, axis=-1, keepdims=True)
-        neg_scale = np.where(mn < 0.0, y / np.maximum(y - mn, 1e-12), 1.0)
-        p3_pos = y + (p3_hdr - y) * neg_scale
-        y2 = shoulder_c1(y, 0.35)
-        p3_scaled = np.where(y > 0.0, p3_pos * (y2 / np.maximum(y, 1e-12)), 0.0)
-        return pull_to_p3_gamut(p3_scaled)
+        return self._sdr(self._colormap(x2d_wb_scaled))
 
     def _exposure(self):
         grey = GREY_SCENE

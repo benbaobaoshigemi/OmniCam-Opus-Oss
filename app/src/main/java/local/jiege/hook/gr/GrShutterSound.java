@@ -7,7 +7,7 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedHelpers;
 import java.io.File;
 import local.jiege.hook.common.Log;
-import local.jiege.hook.common.ModuleAssetFile;
+import local.jiege.hook.common.ModuleSoundAssetCache;
 
 /**
  * GR shutter sounds. The GR mode plays its own sounds (shutter, long exposure start / stop:
@@ -54,6 +54,6 @@ public final class GrShutterSound {
     }
 
     public static File original(Context context, String name) throws Exception {
-        return ModuleAssetFile.extract(context, "gr_sounds/" + name + ".ogg", "jiege_" + name + ".ogg");
+        return ModuleSoundAssetCache.materializePackagedSound(context, "gr_sounds/" + name + ".ogg");
     }
 }

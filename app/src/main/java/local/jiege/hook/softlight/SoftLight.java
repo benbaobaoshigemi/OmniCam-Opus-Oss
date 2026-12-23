@@ -40,7 +40,8 @@ public final class SoftLight {
     private static native void nativeSetFocal(float millimetres);
     private static native void nativeSetLevels(boolean weak, boolean medium, boolean strong);
     private static native void nativeSetNoLocalContrast(boolean on);
-    private static native void nativeSetMasterMode(boolean master);
+    // Legacy JNI name; this boolean enables custom diffusion, not the host mode itself.
+    private static native void nativeSetMasterMode(boolean useCustomDiffusion);
     /** A capture request: the soft light the preview shows now is the one ProProc scatters into this capture. */
     private static native void nativeLatchCapture();
     /** The camera's own soft light choice: off clears the replaced soft light of the preview and the captures. */
@@ -58,51 +59,56 @@ public final class SoftLight {
     private static volatile String lastHncsGrainState;
     private static volatile String lastX100viGrainState;
 
-    /** Syncs HNCS & X100VI Film Grain parameters to native; strictly isolated to real Master mode (never GR or gallery). */
-    public static void syncHncsGrain(boolean realMaster) {
+    /** Applies both supported camera grains; GR and the gallery editor are not Master mode. */
+    public static void syncMasterFilmGrain(boolean realMaster) {
+        syncMasterFilmGrain(realMaster, realMaster ? Settings.snapshot() : java.util.Map.of());
+    }
+
+    public static synchronized void syncMasterFilmGrain(boolean realMaster, java.util.Map<String, ?> snapshot) {
         if (!realMaster) {
             String key = "0";
             if (!key.equals(lastHncsGrainState)) {
-                lastHncsGrainState = key;
                 nativeSetHncsGrain(false, false, 1, 0, 40, 15, 0);
+                lastHncsGrainState = key;
             }
             if (!key.equals(lastX100viGrainState)) {
-                lastX100viGrainState = key;
                 nativeSetX100viGrain(false, false, 0, 0, false);
+                lastX100viGrainState = key;
             }
             return;
         }
-        boolean blend = Settings.getInt(ModuleSettings.MASTER_LOOK_MODE) == MasterStyles.MODE_BLEND;
-        MasterStyle style = MasterStyles.byIndex(Settings.getInt(ModuleSettings.MASTER_LOOK));
+        MasterStyle.IntLookup values = key -> snapshot.get(key) instanceof Integer value ? value : ModuleSettings.defaultInt(key);
+        boolean blend = values.get(ModuleSettings.MASTER_LOOK_MODE) == MasterStyles.MODE_BLEND;
+        MasterStyle style = MasterStyles.byStoredId(values.get(ModuleSettings.MASTER_LOOK));
         if (blend && !style.blendable()) style = MasterStyles.DEFAULT;
-        int tone = blend ? Settings.getInt(ModuleSettings.MASTER_BLEND_TONE) : 100;
-        int colour = blend ? Settings.getInt(ModuleSettings.MASTER_BLEND_COLOUR) : 100;
-        if (!HncsStyle.isGrainActive(style, blend, tone, colour, Settings::getInt)) {
+        int tone = blend ? values.get(ModuleSettings.MASTER_BLEND_TONE) : 100;
+        int colour = blend ? values.get(ModuleSettings.MASTER_BLEND_COLOUR) : 100;
+        if (!HncsStyle.isGrainActive(style, blend, tone, colour, values::get)) {
             String key = "1:0";
             if (!key.equals(lastHncsGrainState)) {
-                lastHncsGrainState = key;
                 nativeSetHncsGrain(true, false, 1, 0, 40, 15, 0);
+                lastHncsGrainState = key;
             }
         } else {
-            int[] g = HncsStyle.resolveGrain(Settings::getInt);
+            int[] g = HncsStyle.resolveGrain(values::get);
             String key = "1:" + g[0] + ":" + g[1] + ":" + g[2] + ":" + g[3] + ":" + g[4] + ":" + g[5];
             if (!key.equals(lastHncsGrainState)) {
-                lastHncsGrainState = key;
                 nativeSetHncsGrain(true, g[0] != 0, g[1], g[2], g[3], g[4], g[5]);
+                lastHncsGrainState = key;
             }
         }
-        if (!X100viStyle.isGrainActive(style, blend, tone, colour, Settings::getInt)) {
+        if (!X100viStyle.isGrainActive(style, blend, tone, colour, values::get)) {
             String key = "1:0";
             if (!key.equals(lastX100viGrainState)) {
-                lastX100viGrainState = key;
                 nativeSetX100viGrain(true, false, 0, 0, false);
+                lastX100viGrainState = key;
             }
         } else {
-            int[] xg = X100viStyle.resolveGrain(Settings::getInt);
+            int[] xg = X100viStyle.resolveGrain(values::get);
             String key = "1:" + xg[0] + ":" + xg[1] + ":" + xg[2];
             if (!key.equals(lastX100viGrainState)) {
-                lastX100viGrainState = key;
                 nativeSetX100viGrain(true, true, xg[0], xg[1], xg[2] != 0);
+                lastX100viGrainState = key;
             }
         }
     }
@@ -120,7 +126,7 @@ public final class SoftLight {
                 Settings.get(ModuleSettings.SOFT_LIGHT_STRONG_WHITE_MIST));
             nativeSetFocal(on ? focalOf(context, uri) : 0f);
             nativeSetMasterMode(on);
-            syncHncsGrain(false);
+            syncMasterFilmGrain(false);
         });
     }
 
@@ -156,15 +162,17 @@ public final class SoftLight {
                     lastFocalMm = -1f;
                     reportZoom(symbols, 1.0f);
                     nativeSetNoLocalContrast(Settings.get(ModuleSettings.SOFT_LIGHT_NO_LOCAL_CONTRAST));
-                    syncHncsGrain(MasterColor.inMaster());
+                    syncMasterFilmGrain(MasterColor.inMaster());
                 }
             }));
         for (String stage : new String[] {"FilterPresenter.apply", "FilterPresenter.captureRequest"}) {
             Log.guard(TAG, "soft light mode at " + stage, () -> XposedBridge.hookMethod(symbols.method(stage), new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                     Object mode = symbols.get("FeaturePresenter.modeName", param.thisObject);
-                    nativeSetMasterMode(FilterScope.MASTER_MODE.equals(mode) || GR_MODE.equals(mode));
-                    syncHncsGrain(FilterScope.MASTER_MODE.equals(mode));
+                    boolean actualMaster = FilterScope.MASTER_MODE.equals(mode);
+                    boolean useCustomDiffusion = actualMaster || GR_MODE.equals(mode);
+                    nativeSetMasterMode(useCustomDiffusion);
+                    syncMasterFilmGrain(actualMaster);
                     nativeSetStockOn(stockOn(symbols, param.thisObject));
                     if (stage.endsWith("captureRequest")) nativeLatchCapture();
                 }

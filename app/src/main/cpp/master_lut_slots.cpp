@@ -13,7 +13,7 @@
 // identity at its zero parameter. Stages run on the stock table's own entries, so there is no
 // resampling beyond the stock merges.
 //
-// Capture (libBasicTonePhotoX9.so, BasicTone_OGL::loadContext): the merges go through
+// Capture (libBasicTonePhoto.so, BasicTone_OGL::loadContext): the merges go through
 // BasicTone::MergeLutTet_resize(src, lut, dst, nSrc, nLut), planar tables, channel 0 fastest.
 //   resize(LMT, SC∘CWCM, dst)   stock adjustments set        -> src Pre(LMT), dst Post(dst)
 //   resize(LMT, ODT, dst)       stock adjustments all zero  -> src Post(Pre(LMT))
@@ -26,6 +26,7 @@
 // Post(Pre()) to the returned table (MasterLutSlots.java).
 #include <android/log.h>
 #include <jni.h>
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <atomic>
@@ -34,6 +35,8 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <map>
+#include <array>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -48,10 +51,10 @@ namespace {
 constexpr char kTag[] = "MasterLutSlots";
 constexpr char kRicohLmt[] = "/data/user/0/com.oplus.camera/files/ricoh_gr/lmt";
 
-// BasicTone (libBasicTonePhotoX9.so, X9U stock libBasicTonePhoto md5 827ff5d7…) table pointers.
-constexpr size_t kLmtTable = 0xd48;
-constexpr size_t kOdtTable = 0xd50;
-constexpr size_t kScCwcmTable = 0xd58;
+// BasicTone (libBasicTonePhoto.so, the ROM's own) table pointers.
+constexpr size_t kLmtTable = 0xf50;
+constexpr size_t kOdtTable = 0xf58;
+constexpr size_t kScCwcmTable = 0xf60;
 
 // Slot parameters, in MasterLutSlots.Param order.
 enum Param { kContrast, kFxBlue, kMonoPan, kParamCount };
@@ -90,6 +93,9 @@ struct Cube {
 using Stage = std::function<void(float rgb[3])>;
 
 struct Slots {
+    std::array<int, kParamCount> requested{};
+    int monoPan = 0;
+    bool ready = true;
     std::vector<Stage> pre, post;
 };
 
@@ -141,8 +147,6 @@ bool contrastStage(int value, Stage &stage) {
     return true;
 }
 
-std::atomic<bool> monoPanSelectedFlag{false};
-std::atomic<int> monoPanVariantValue{0};
 
 // MonoPan50 (Xiaomi M3): the LMT output is taken back to scene light along the master neutral curve, reduced to grey
 // luma (.299 / .587 / .114) and written back as a grey HLG signal along the same curve (no tone change). The M3
@@ -158,14 +162,14 @@ float interpolate(const float *table, int count, float position) {
 // itself, as a table, with the grain's own tone shift. The capture's stage only turns grey.
 thread_local bool previewStages = false;
 
-void monoPanStage(float rgb[3]) {
+void monoPanStage(float rgb[3], int variant) {
     float luma = 0;
     constexpr float weights[3] = {0.299f, 0.587f, 0.114f};
     for (int c = 0; c < 3; ++c) luma += weights[c] * interpolate(kSoftHlgToScene, kSoftCurveN, rgb[c] * (kSoftCurveN - 1));
     float grey;
     if (previewStages) {
         float code = interpolate(kM3Gamma, kM3GammaN, luma * (kM3GammaN - 1));
-        const float *shift = kM3GrainShift[monoPanVariantValue.load() == 2 ? 1 : 0];
+        const float *shift = kM3GrainShift[variant == 2 ? 1 : 0];
         code = std::clamp(code + interpolate(shift, 256, code * 255.0f) / 255.0f, 0.0f, 1.0f);
         grey = interpolate(kM3HlgOfDisplay, kM3DisplayN, code * (kM3DisplayN - 1));
     } else {
@@ -178,18 +182,21 @@ void monoPanStage(float rgb[3]) {
 }
 
 
-std::shared_ptr<const Slots> build(const int values[kParamCount]) {
+std::shared_ptr<const Slots> build(const std::array<int, kParamCount> &values) {
     auto built = std::make_shared<Slots>();
+    built->requested = values;
     Stage stage;
-    if (values[kContrast] != 0 && contrastStage(values[kContrast], stage)) built->pre.push_back(stage);
-    // 彩色 Fx 蓝: 0..100 (Fujifilm 弱 / 强 at about 50 / 100).
+    if (values[kContrast] != 0) {
+        if (contrastStage(values[kContrast], stage)) built->pre.push_back(stage);
+        else built->ready = false;
+    }
     if (values[kFxBlue] > 0) {
-        float amount = static_cast<float>(std::min(values[kFxBlue], 100));
+        float amount = static_cast<float>(values[kFxBlue]);
         built->post.push_back([amount](float rgb[3]) { fxblue::apply(amount, rgb); });
     }
-    if (values[kMonoPan] > 0) built->post.push_back(monoPanStage);
-    monoPanSelectedFlag = values[kMonoPan] > 0;
-    monoPanVariantValue = values[kMonoPan];
+    built->monoPan = values[kMonoPan];
+    if (built->monoPan > 0)
+        built->post.push_back([variant = built->monoPan](float rgb[3]) { monoPanStage(rgb, variant); });
     return built;
 }
 
@@ -259,10 +266,89 @@ uintptr_t load3D(void *object, float *src, void *dst, int n) {
 
 using Resize2Rgb = uintptr_t (*)(float *, float *, float *, int, int, int, int);
 Resize2Rgb originalResize2Rgb;
+std::recursive_mutex combineMutex;
+std::atomic<void *> combineLibrary{nullptr};
 std::atomic<bool> previewMaster{false};
 std::atomic<bool> previewApplied{false};
+std::atomic<bool> previewPlainAddress{false};
+std::mutex previewStockMutex;
+std::vector<float> previewStock;
+int previewStockEdge = 0;
+std::vector<float> previousStock;
+int previousStockEdge = 0;
+decltype(slots()) previousGradeSlots;
+std::shared_ptr<const PlainPreviewGrade> preparedGrade;
+int64_t buildingPreviewUpload = 0;
+std::mutex previewPublicationMutex;
+std::map<int64_t, std::shared_ptr<const PlainPreviewGrade>> preparedUploads;
+std::shared_ptr<const AppliedMasterPreview> appliedPreview;
+
+// The combiner lock spans begin/end. A single adjustment cube covers all preview
+// looks; selecting another card or rebaking its scene A does not rebuild this cube.
+std::shared_ptr<const PlainPreviewGrade> preparePlainPreviewGrade() {
+    std::vector<float> stock;
+    int stockEdge;
+    {
+        std::lock_guard<std::mutex> lock(previewStockMutex);
+        stock.swap(previewStock);
+        stockEdge = previewStockEdge;
+        previewStockEdge = 0;
+    }
+    const auto active = slots();
+    if (active == previousGradeSlots && stockEdge == previousStockEdge && stock == previousStock) return preparedGrade;
+    previousGradeSlots = active;
+    previousStockEdge = stockEdge;
+    previousStock = stock;
+
+    if (stock.empty() && active->pre.empty() && active->post.empty()) {
+        return preparedGrade = {};
+    }
+    constexpr int n = 33, count = n * n * n;
+    auto grade = std::make_shared<PlainPreviewGrade>();
+    grade->edge = n;
+    grade->rgba.resize(size_t(4) * count);
+    std::vector<float> planar(size_t(3) * count), interleaved(size_t(3) * count);
+    previewStages = true;
+    for (int i = 0; i < count; ++i) {
+        float rgb[3] = {float(i % n) / (n - 1), float(i / n % n) / (n - 1), float(i / (n*n)) / (n - 1)};
+        run(active->pre, rgb);
+        for (int c = 0; c < 3; ++c) {
+            planar[i + c * count] = rgb[c];
+            interleaved[i * 3 + c] = rgb[c];
+        }
+    }
+    if (!stock.empty() && originalResize2Rgb)
+        originalResize2Rgb(planar.data(), stock.data(), interleaved.data(), n, stockEdge, 0, count);
+    applyInterleaved(active->post, interleaved.data(), 0, count);
+    previewStages = false;
+    for (int i = 0; i < count; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            const float v = interleaved[3*i+c];
+            grade->rgba[4*i+c] = std::isfinite(v) ? uint8_t(std::lround(std::clamp(v, 0.0f, 1.0f)*255.0f)) : 0;
+        }
+        grade->rgba[4*i+3] = 255;
+    }
+    return preparedGrade = std::move(grade);
+}
 
 uintptr_t resize2Rgb(float *src, float *lut, float *dst, int nSrc, int nLut, int begin, int end) {
+    if (previewPlainAddress.load() && src && dst && nSrc > 1 && nSrc <= 128 && begin >= 0
+        && end >= begin && end <= nSrc*nSrc*nSrc) {
+        if (lut && nLut > 1 && nLut <= 128) {
+            std::lock_guard<std::mutex> lock(previewStockMutex);
+            if (previewStock.empty()) {
+                previewStock.assign(lut, lut + size_t(3)*nLut*nLut*nLut);
+                previewStockEdge = nLut;
+            }
+        }
+        const int count = nSrc*nSrc*nSrc;
+        std::vector<float> address(size_t(3)*(end-begin));
+        for (int i=begin; i<end; ++i)
+            for (int c=0; c<3; ++c) address[3*(i-begin)+c] = src[i+c*count];
+        const auto result = originalResize2Rgb(src, lut, dst, nSrc, nLut, begin, end);
+        std::copy(address.begin(), address.end(), dst+3*begin);
+        return result;
+    }
     auto active = slots();
     if (!previewMaster.load() || (active->pre.empty() && active->post.empty())) {
         return originalResize2Rgb(src, lut, dst, nSrc, nLut, begin, end);
@@ -281,17 +367,20 @@ uintptr_t resize2Rgb(float *src, float *lut, float *dst, int nSrc, int nLut, int
 
 }  // namespace
 
-bool monoPanSelected() { return monoPanSelectedFlag; }
+bool monoPanSelected() { return slots()->monoPan > 0; }
 
-int monoPanVariant() { return monoPanVariantValue; }
+int monoPanVariant() { return slots()->monoPan; }
 
 void onLibraryLoadedForLutSlots(HookFunction hook, const char *name, void *handle) {
-    if (std::strstr(name, "libBasicTonePhotoX9.so") && !originalResize) {
+    if (std::strstr(name, "libBasicTonePhoto.so")) {
         hookExport(hook, handle, "_ZN9BasicTone18MergeLutTet_resizeEPfS0_S0_ii",
                    reinterpret_cast<void *>(resize), reinterpret_cast<void **>(&originalResize), kTag);
         hookExport(hook, handle, "_ZN13BasicTone_OGL9load3DLutIDhEEiPfPT_i",
                    reinterpret_cast<void *>(load3D), reinterpret_cast<void **>(&originalLoad3D), kTag);
-    } else if (std::strstr(name, "libCombineLut.so") && !originalResize2Rgb) {
+    } else if ((std::strstr(name, "libCombineLutJni.so") || std::strstr(name, "libCombineLut.so"))) {
+        // The camera loads the JNI wrapper. Its DT_NEEDED dependency is visible through
+        // this handle even when the loader never reports a separate dlopen for the combiner.
+        combineLibrary.store(handle);
         hookExport(hook, handle, "_Z22MergeLutTet_resize2rgbPfS_S_iiii",
                    reinterpret_cast<void *>(resize2Rgb), reinterpret_cast<void **>(&originalResize2Rgb), kTag);
     }
@@ -299,25 +388,49 @@ void onLibraryLoadedForLutSlots(HookFunction hook, const char *name, void *handl
 
 extern "C" JNIEXPORT void JNICALL
 Java_local_jiege_hook_masterlut_MasterLutSlots_nativeSetParams(JNIEnv *env, jclass, jintArray values) {
-    int params[kParamCount] = {};
+    if (!values) return;
+    std::array<int, kParamCount> params{};
     jsize length = std::min<jsize>(env->GetArrayLength(values), kParamCount);
-    env->GetIntArrayRegion(values, 0, length, params);
-    auto built = build(params);
+    env->GetIntArrayRegion(values, 0, length, params.data());
+    if (env->ExceptionCheck()) return;
+    params[kContrast] = std::clamp(params[kContrast], -100, 100);
+    params[kFxBlue] = std::clamp(params[kFxBlue], 0, 100);
+    params[kMonoPan] = params[kMonoPan] == 2 ? 2 : params[kMonoPan] > 0 ? 1 : 0;
     std::lock_guard<std::mutex> lock(slotsMutex);
-    current = built;
+    if (current->ready && current->requested == params) return;
+    current = build(params);
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_local_jiege_hook_masterlut_MasterLutSlots_nativePreviewBegin(JNIEnv *, jclass, jboolean master) {
+Java_local_jiege_hook_masterlut_MasterLutSlots_nativePreviewBegin(JNIEnv *, jclass, jboolean master, jboolean plain, jlong uploadId) {
+    combineMutex.lock();
     previewApplied.store(false);
     previewMaster.store(master);
+    buildingPreviewUpload = master && plain ? uploadId : 0;
+    previewPlainAddress.store(buildingPreviewUpload > 0);
+    std::lock_guard<std::mutex> lock(previewStockMutex);
+    previewStock.clear();
+    previewStockEdge = 0;
 }
 
 // The returned preview table (interleaved RGB, size³ entries). When the stock skipped the merge (every
 // stock adjustment at zero) it is the LMT itself, and the slots apply as Post(Pre()).
 extern "C" JNIEXPORT void JNICALL
 Java_local_jiege_hook_masterlut_MasterLutSlots_nativePreviewEnd(JNIEnv *env, jclass, jfloatArray table, jint size) {
+    std::lock_guard<std::recursive_mutex> guard(combineMutex, std::adopt_lock);
     bool master = previewMaster.exchange(false);
+    if (previewPlainAddress.exchange(false)) {
+        const int64_t upload = buildingPreviewUpload;
+        buildingPreviewUpload = 0;
+        if (upload > 0) {
+            auto grade = master && table ? preparePlainPreviewGrade() : nullptr;
+            std::lock_guard<std::mutex> lock(previewPublicationMutex);
+            if (master && table) preparedUploads.insert_or_assign(upload, std::move(grade));
+            else preparedUploads.erase(upload);
+            while (preparedUploads.size() > 16) preparedUploads.erase(preparedUploads.begin());
+        }
+        return;
+    }
     auto active = slots();
     if (!master || previewApplied.load() || !table || (active->pre.empty() && active->post.empty())) return;
     jsize count = size * size * size;
@@ -329,4 +442,111 @@ Java_local_jiege_hook_masterlut_MasterLutSlots_nativePreviewEnd(JNIEnv *env, jcl
     applyInterleaved(active->post, rgb, 0, count);
     previewStages = false;
     env->ReleaseFloatArrayElements(table, rgb, 0);
+}
+
+std::shared_ptr<const AppliedMasterPreview> appliedMasterPreview() {
+    return std::atomic_load(&appliedPreview);
+}
+
+void commitMasterPreview(int64_t uploadId, std::string look) {
+    std::lock_guard<std::mutex> lock(previewPublicationMutex);
+    // Ordered even when the most recent successful host upload had no grade.
+    // A zero-id reset clears candidate data without allowing an older upload
+    // to overwrite a newer published host state.
+    static int64_t lastCommittedUploadId = 0;
+    if (uploadId > 0 && uploadId < lastCommittedUploadId) return;
+    if (uploadId > 0) lastCommittedUploadId = uploadId;
+    if (uploadId <= 0 || look.empty()) {
+        std::atomic_store(&appliedPreview, std::shared_ptr<const AppliedMasterPreview>{});
+        if (uploadId <= 0) preparedUploads.clear();
+        return;
+    }
+    const auto previous = std::atomic_load(&appliedPreview);
+    auto it = preparedUploads.find(uploadId);
+    if (it == preparedUploads.end()) {
+        std::atomic_store(&appliedPreview, std::shared_ptr<const AppliedMasterPreview>{});
+        return;
+    }
+    if (previous && previous->uploadId == uploadId && previous->look == look && previous->grade == it->second) return;
+    std::atomic_store(&appliedPreview, std::make_shared<const AppliedMasterPreview>(
+            AppliedMasterPreview{uploadId, std::move(look), it->second}));
+}
+// The stock Java wrapper owns one global context. Each strip bake needs its own LMT directory.
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_local_jiege_hook_mastercolor_StripTables_combine(JNIEnv *env, jclass, jobjectArray paths,
+        jintArray args, jfloatArray levels, jobjectArray options) {
+    auto fail = [&](const char *reason) -> jfloatArray {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), reason);
+        return nullptr;
+    };
+    void *library = combineLibrary.load();
+    if (!library) return fail("CombineLut library not loaded");
+    struct Init {
+        const char *paths[3];
+        int format, mode;
+        const char *extra;
+        int version;
+        char reserved[244];
+    } init{};
+    struct Process {
+        int legacy, controls[4];
+        float levels[3];
+        std::string options[64];
+    } input{};
+    struct Output { int edge; float *data; } output{};
+    auto create = reinterpret_cast<int (*)(Init *, void **)>(dlsym(library, "CombineLut_Initialize"));
+    auto run = reinterpret_cast<int (*)(Process *, Output *, void *)>(dlsym(library, "CombineLut_Process"));
+    auto release = reinterpret_cast<void (*)(void *)>(dlsym(library, "CombineLut_Release"));
+    if (!create || !run || !release) return fail("CombineLut exports missing");
+    auto read = [&](jobjectArray a, int i) {
+        jstring s = static_cast<jstring>(env->GetObjectArrayElement(a, i));
+        if (!s) return std::string();
+        const char *chars = env->GetStringUTFChars(s, nullptr);
+        std::string value(chars);
+        env->ReleaseStringUTFChars(s, chars);
+        env->DeleteLocalRef(s);
+        return value;
+    };
+    std::string names[4];
+    for (int i = 0; i < 3; ++i) {
+        names[i] = read(paths, i);
+        init.paths[i] = names[i].c_str();
+    }
+    if (env->GetArrayLength(paths) == 4) {
+        names[3] = read(paths, 3);
+        init.extra = names[3].c_str();
+    }
+    jint values[7];
+    env->GetIntArrayRegion(args, 0, 7, values);
+    init.mode = values[0];
+    init.format = values[1];
+    init.version = values[2];
+    std::copy_n(values + 3, 4, input.controls);
+    env->GetFloatArrayRegion(levels, 0, 3, input.levels);
+    if (options) for (int i = 0; i < std::min(64, env->GetArrayLength(options)); ++i)
+        input.options[i] = read(options, i);
+    void *ctx = nullptr;
+    if (create(&init, &ctx) != 0 || !ctx) return fail("CombineLut_Initialize failed");
+    jfloatArray table = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(combineMutex);
+        previewApplied.store(false);
+        previewMaster.store(true);
+        int result = run(&input, &output, ctx);
+        previewMaster.store(false);
+        if (result == 0 && output.data && output.edge > 0 && output.edge <= 128) {
+            int count = output.edge * output.edge * output.edge;
+            auto active = slots();
+            if (!previewApplied.load()) {
+                previewStages = true;
+                applyInterleaved(active->pre, output.data, 0, count);
+                applyInterleaved(active->post, output.data, 0, count);
+                previewStages = false;
+            }
+            table = env->NewFloatArray(3 * count);
+            env->SetFloatArrayRegion(table, 0, 3 * count, output.data);
+        }
+    }
+    release(ctx);
+    return table ? table : fail("CombineLut_Process returned no table");
 }

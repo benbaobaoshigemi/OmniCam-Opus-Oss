@@ -1,11 +1,9 @@
 package local.jiege.hook.filters;
 
-import android.widget.TextView;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import java.util.List;
-import local.jiege.hook.common.ModeName;
 import local.jiege.hook.common.Symbols;
 
 /**
@@ -30,7 +28,7 @@ public final class FilterLabels {
     }
 
     /** Title for a filter type in a scope, or null to keep the camera's name. */
-    private static String titleFor(FilterScope scope, String type) {
+    static String titleFor(FilterScope scope, String type) {
         FilterEntry entry = FilterCore.get(scope).find(type);
         return entry == null ? null : entry.title;
     }
@@ -56,24 +54,6 @@ public final class FilterLabels {
                 });
             }
         } catch (Throwable t) { XposedBridge.log(TAG + ": filter bean naming hook failed " + t); }
-        try {
-            final Symbols symbols = Symbols.get();
-            XposedBridge.hookMethod(symbols.method("Card.layout"), new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam x) {
-                    try {
-                        Object model = symbols.get("Card.mode", x.thisObject);
-                        if (model == null) return;
-                        FilterScope scope = FilterScope.ofMode(ModeName.of(model));
-                        String title = titleFor(scope, (String) symbols.call("ModeUi.filterType", model));
-                        TextView view = FilterCards.cardTexts(x.thisObject)[0];
-                        if (title != null && view != null) {
-                            view.setText(title);
-                            FilterCards.fitCardTextWidths(x.thisObject);
-                        }
-                    } catch (Throwable t) { XposedBridge.log(TAG + ": card label failed " + t); }
-                }
-            });
-        } catch (Throwable t) { XposedBridge.log(TAG + ": card hook failed " + t); }
     }
 
     private static String titleForType(String type) {

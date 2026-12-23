@@ -24,6 +24,8 @@ template <typename T> T scalar(const Arg &arg) { return field<T>(arg.value, 0); 
 struct Api {
     int (*queueInfo)(void *, unsigned, size_t, void *, size_t *);
     void *(*createProgram)(void *, unsigned, const char **, const size_t *, int *);
+    void *(*createBinary)(void *, unsigned, const void **, const size_t *, const unsigned char **, int *, int *);
+    int (*programInfo)(void *, unsigned, size_t, void *, size_t *);
     int (*buildProgram)(void *, unsigned, const void **, const char *, void *, void *);
     int (*buildInfo)(void *, void *, unsigned, size_t, void *, size_t *);
     void *(*createKernel)(void *, const char *, int *);
@@ -40,6 +42,8 @@ struct Api {
         const void *table = field<void *>(field<void *>(engine, 0x38), 8);
         queueInfo = field<decltype(queueInfo)>(table, 0x58);
         createProgram = field<decltype(createProgram)>(table, 0xa8);
+        createBinary = field<decltype(createBinary)>(table, 0xb0);
+        programInfo = field<decltype(programInfo)>(table, 0xd0);
         buildProgram = field<decltype(buildProgram)>(table, 0xc8);
         buildInfo = field<decltype(buildInfo)>(table, 0xd8);
         createKernel = field<decltype(createKernel)>(table, 0xe0);

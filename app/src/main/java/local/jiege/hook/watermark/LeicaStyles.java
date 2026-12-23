@@ -23,7 +23,7 @@ public final class LeicaStyles {
     public static final String STYLE_PREFIX = "personalize_leica_";
 
     public static final int[] STYLE_ORDER = {
-        1, 2, 3, 4, 5, 67, 68, 69, 70, 88, 89, 90, 91, 92, 93, 94, 104, 111, 135
+        1, 2, 202, 3, 4, 5, 67, 68, 69, 70, 270, 88, 89, 90, 91, 92, 93, 94, 104, 111, 135
     };
 
     private static final Map<Integer, StylePreset> PRESETS;
@@ -35,6 +35,8 @@ public final class LeicaStyles {
         Map<Integer, StylePreset> map = new HashMap<>();
         map.put(1, new StylePreset(1, "Leica Classic", "layout", "white", "location_latlng", true, true, true, false, true));
         map.put(2, new StylePreset(2, "Leica Limited", "layout", "white", "location_latlng_switch", true, true, true, false, true));
+        // Copy of 2 whose template (leica/202) has the top-right model emptied; the frame keeps its size.
+        map.put(202, new StylePreset(202, "Leica Limited No Model", "layout", "white", "location_latlng_switch", true, true, true, false, true));
         map.put(3, new StylePreset(3, "LEICA THREE", "layout", "white", "location_off", true, true, false, false, true));
         map.put(4, new StylePreset(4, "LEICA FOUR", "layout", "white", "location_off", true, true, false, false, true));
         map.put(5, new StylePreset(5, "LEICA FIVE", "outer_border_right", "white", "location_off", true, true, false, false, true));
@@ -42,6 +44,8 @@ public final class LeicaStyles {
         map.put(68, new StylePreset(68, "LEICA SEVEN", "bottom", "transparent_white", "location_latlng_switch", true, true, true, true, false));
         map.put(69, new StylePreset(69, "LEICA EIGHT", "layout", "white", "location_latlng_switch", true, true, true, false, true));
         map.put(70, new StylePreset(70, "LEICA NINE", "layout", "white", "location_latlng_switch", true, true, true, false, true));
+        // Copy of 70 whose template (leica/270) has the header (model, divider, LEICA mark) emptied; the frame keeps its size.
+        map.put(270, new StylePreset(270, "LEICA NINE No Model", "layout", "white", "location_latlng_switch", true, true, true, false, true));
         map.put(88, new StylePreset(88, "Leica 100-Year Full Frame", "layout", "white", "location_address", true, true, true, false, true));
         map.put(89, new StylePreset(89, "Leica 100-Year Side", "outer_border_right", "white", "location_address", true, true, true, false, true));
         map.put(90, new StylePreset(90, "Leica Editorial Red", "layout", "white", "location_latlng_switch", true, true, true, false, true));

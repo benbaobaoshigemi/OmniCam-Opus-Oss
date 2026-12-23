@@ -36,6 +36,7 @@ public final class MasterFilterCompletion {
         } catch (Throwable error) {
             Log.e(TAG, "preset list sync hook failed", error);
         }
+        Log.guard(TAG, "master look cards", MasterLookPager::install);
         try {
             MasterProPresets.install(classLoader);
         } catch (Throwable error) {

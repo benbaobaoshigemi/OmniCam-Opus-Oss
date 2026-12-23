@@ -90,7 +90,7 @@ public final class HncsStyle extends MasterStyle {
     public static final Param[] GRAIN_PARAMS = {GRAIN_AMOUNT, GRAIN_SIZE, GRAIN_ROUGHNESS, GRAIN_COLOR};
 
     HncsStyle() {
-        super(1, "X2D", "哈苏自然色彩解决方案");
+        super(MasterStyles.STYLE_HNCS, "X2D", "哈苏自然色彩解决方案");
     }
 
     @Override public Choice[] choices() {

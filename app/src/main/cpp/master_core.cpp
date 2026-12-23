@@ -101,6 +101,20 @@ void yieldToCamera() {
 #endif
 }
 
+// body(begin, end) over [0, count) in chunks, on `threads` threads.
+template <typename F>
+void parallelChunks(int threads, bool low, size_t count, F &&body) {
+    constexpr size_t kChunk = 4096;
+    std::atomic<size_t> next{0};
+    auto worker = [&]() {
+        if (low) yieldToCamera();
+        for (size_t begin; (begin = next.fetch_add(kChunk)) < count;) body(begin, std::min(begin + kChunk, count));
+    };
+    std::vector<std::thread> pool;
+    for (int i = 0; i < threads; i++) pool.emplace_back(worker);
+    for (auto &t : pool) t.join();
+}
+
 // toneCurve index of an HLG code h: round(h * 1023) with halves up. hlgOetf rises with its argument,
 // so the index of u = hlgOetf^-1(h) is the number of steps at or below u: step[k - 1] is the smallest
 // u whose index reaches k, found on hlgOetf itself so that the count equals the rounded code exactly.
@@ -154,97 +168,109 @@ const ToneIndex &toneIndex() {
     return index;
 }
 
-// Display-linear P3 -> LMT output through the HDRTransform master model (toneCurve luma, HLG ratio).
-// The scale s whose output luma meets the target is bisected on the grid j * 8 / 2^24 (j = 1 .. 2^24 - 1;
-// 24 halvings of [0, 8)): the result is (J + 0.5) of a cell, J the number of grid points whose luma is still
-// under the target. The luma only changes where a channel's toneCurve index steps, so J is found without
-// halving all the way: `hint` (the previous node's J, nodes next to each other have close scales) brackets
-// it, halving continues until the bracket holds at most eight index steps, and the steps are then placed
-// on the grid and walked in order. Every comparison is the bisection's own, so the result is the same.
+// Display-linear P3 -> LMT output through the verified HDRTransform master pointwise model:
+//   pro_preprocframe: hdrLinearV2 = clamp(hlg_inv(h) * dot(hlg_inv(h), W2020)^0.2, 0, 1)
+//                     sdrDarkV2   = srgb_oetf(hdrLinearV2)
+//                     colorGain   = sdrDarkV2 / (dot(sdrDarkV2, W601) + eps)
+//   pro_colorrestore: out         = clamp(dot(toneCurve[h], W601) * colorGain, 0, 1)
+// Setting sdrDarkV2 = alpha * srgb_oetf(T) matches colorGain exactly; inverting sRGB and the
+// BT.2020 HLG OOTF (g^(-1/6)) gives h(alpha) monotonically, so one 1D bisection in u = alpha * max(E)
+// on [0, 1] solves toneCurve luma == target luma to < 1e-6.
 void invertOutput(const EngineData &d, const float t[3], float out[3], int &hint) {
-    constexpr int64_t kCells = int64_t(1) << 24;
-    constexpr double kDelta = 8.0 / double(kCells);
-    double T[3], target = 0;
+    constexpr double kW2020[3] = {0.2627, 0.678, 0.0593};
+    constexpr double kSrgbA = 1.0550107189475866, kSrgbC = 12.92, kSrgbCd = 12.92 * 0.0030412825601275209;
+    constexpr int kCells = 1 << 20;
+    constexpr double kInvCells = 1.0 / double(kCells);
+
+    auto srgbDecodeHdrt = [](double u) -> double {
+        u = std::min(std::max(u, 0.0), 1.0);
+        return u < kSrgbCd ? u / kSrgbC : std::pow((u + (kSrgbA - 1.0)) / kSrgbA, 2.4);
+    };
+
+    double E[3], target = 0.0, maxE = 0.0;
     for (int c = 0; c < 3; c++) {
-        T[c] = std::min(std::max(double(t[c]), 0.0), 1.0);
-        target += kW601[c] * srgbEncode(T[c]);
+        E[c] = srgbEncode(std::min(std::max(double(t[c]), 0.0), 1.0));
+        target += kW601[c] * E[c];
+        if (E[c] > maxE) maxE = E[c];
     }
+    if (maxE <= 0.0) {
+        out[0] = out[1] = out[2] = 0.0f;
+        return;
+    }
+
+    const double invMaxE = 1.0 / maxE;
     const ToneIndex &toneOf = toneIndex();
-    auto indexAt = [&](int c, int64_t j) { return toneOf(double(j) * kDelta * T[c]); };
-    // The luma at grid point j is under the target (the bisection takes j = 0 as under, 2^24 as not).
-    auto below = [&](int64_t j) {
+    auto evalLin = [&](double alpha, double lin[3]) {
+        double v[3];
+        for (int c = 0; c < 3; c++) v[c] = srgbDecodeHdrt(alpha * E[c]);
+        const double g = kW2020[0] * v[0] + kW2020[1] * v[1] + kW2020[2] * v[2];
+        const double invOotf = g > 0.0 ? std::pow(g, -1.0 / 6.0) : 0.0;
+        for (int c = 0; c < 3; c++) lin[c] = v[c] * invOotf;
+    };
+    auto below = [&](int j) -> bool {
         if (j <= 0) return true;
-        if (j >= kCells) return false;
-        double y = 0;
-        for (int c = 0; c < 3; c++) y += kW601[c] * d.toneCurve[indexAt(c, j)];
+        double lin[3];
+        evalLin((double(j) * kInvCells) * invMaxE, lin);
+        double y = 0.0;
+        for (int c = 0; c < 3; c++) y += kW601[c] * d.toneCurve[toneOf(lin[c])];
         return y < target;
     };
-    int64_t jl = 0, jh = kCells;
-    if (hint > 0) {
-        int64_t w = std::max<int64_t>(hint >> 6, 64);
-        jl = std::max<int64_t>(hint - w, 0);
-        jh = std::min<int64_t>(hint + w, kCells);
-        while (jh < kCells && below(jh)) {
-            jl = jh;
-            w *= 2;
-            jh = std::min<int64_t>(jh + w, kCells);
+
+    int jl = 0, jh = kCells;
+    if (below(kCells)) {
+        jl = jh = kCells;
+    } else {
+        if (hint > 0 && hint < kCells) {
+            int w = kCells >> 6;
+            jl = std::max(hint - w, 0);
+            jh = std::min(hint + w, kCells);
+            while (jh < kCells && below(jh)) {
+                jl = jh;
+                w *= 2;
+                jh = std::min(jh + w, kCells);
+            }
+            while (jl > 0 && !below(jl)) {
+                jh = jl;
+                w *= 2;
+                jl = jl > w ? jl - w : 0;
+            }
         }
-        while (jl > 0 && !below(jl)) {
-            jh = jl;
-            w *= 2;
-            jl = jl > w ? jl - w : 0;
-        }
-    }
-    // 2^24 is only taken as not under the target: test the last grid point so that !below(jh) holds by evaluation.
-    if (jh == kCells) {
-        if (below(kCells - 1)) jl = kCells - 1; else jh = kCells - 1;
-    }
-    // Here below(jl) and !below(jh).
-    while (jh - jl > 1) {
-        int low[3], high[3], steps = 0;
-        for (int c = 0; c < 3; c++) {
-            low[c] = indexAt(c, jl);
-            high[c] = indexAt(c, jh);
-            steps += high[c] - low[c];
-        }
-        if (steps > 8) {
-            int64_t mid = (jl + jh) / 2;
+        while (jh - jl > 1) {
+            int mid = (jl + jh) >> 1;
             if (below(mid)) jl = mid; else jh = mid;
-            continue;
         }
-        // First grid point at which each step in (jl, jh] is reached.
-        int64_t at[8];
-        int n = 0;
-        for (int c = 0; c < 3; c++) {
-            for (int k = low[c]; k < high[c]; k++) {
-                double reach = toneOf.step[size_t(k)];
-                int64_t j = std::min<int64_t>(std::max<int64_t>(int64_t(std::ceil(reach / (T[c] * kDelta))), jl + 1), jh);
-                while (j > jl + 1 && double(j - 1) * kDelta * T[c] >= reach) j--;
-                while (j < jh && double(j) * kDelta * T[c] < reach) j++;
-                at[n++] = j;
-            }
-        }
-        std::sort(at, at + n);
-        // The luma is constant from one step to the next: the first step at which it is no longer under
-        // the target ends the run of grid points under it.
-        int64_t last = jl;
-        if (n > 0 && (jl > 0 || below(1))) {
-            last = jh - 1;
-            for (int m = 0; m < n; m++) {
-                if (!below(at[m])) {
-                    last = at[m] - 1;
-                    break;
-                }
-            }
-        }
-        jl = last;
-        jh = last + 1;
     }
-    hint = int(std::max<int64_t>(jl, 1));
-    double s = (double(jl) + 0.5) * kDelta;
-    for (int c = 0; c < 3; c++) out[c] = float(std::min(std::max(hlgOetf(s * T[c]), 0.0), 1.0));
+    hint = std::max(jl, 1);
+    const double alpha = (jl == kCells ? 1.0 : (double(jl) + 0.5) * kInvCells) * invMaxE;
+    double lin[3];
+    evalLin(alpha, lin);
+    for (int c = 0; c < 3; c++) out[c] = float(std::min(std::max(hlgOetf(lin[c]), 0.0), 1.0));
 }
 
+
+// Sensor renderers can quantize many lattice nodes to one display colour.
+// The inverse depends only on that exact RGB triple and the fixed engine curve.
+// Keep scratch local to one worker, including the search hint for the next node.
+struct InverseEntry {
+    uint32_t rgb[3];
+    float result[3];
+    int hint;
+};
+constexpr size_t kInverseSlots = 4096;
+
+void invertRepeated(const EngineData &d, const float rgb[3], float out[3], int &hint, InverseEntry *entries) {
+    uint32_t key[3];
+    std::memcpy(key, rgb, sizeof key);
+    const uint32_t hash = key[0] * 0x9e3779b1u ^ key[1] * 0x85ebca77u ^ key[2] * 0xc2b2ae3du;
+    InverseEntry &entry = entries[(hash ^ (hash >> 16)) & (kInverseSlots - 1)];
+    if (!entry.hint || std::memcmp(entry.rgb, key, sizeof key)) {
+        std::memcpy(entry.rgb, key, sizeof key);
+        invertOutput(d, rgb, entry.result, hint);
+        entry.hint = hint;
+    }
+    hint = entry.hint;
+    std::memcpy(out, entry.result, sizeof entry.result);
+}
 
 uint64_t fnv(const void *data, size_t n, uint64_t h = 1469598103934665603ull) {
     const uint8_t *p = static_cast<const uint8_t *>(data);
@@ -465,7 +491,19 @@ std::string Key::name() const {
     uint64_t h = fnv(ccm.data(), sizeof(float) * 9);
     if (cameraGain[1] > 0) h = fnv(cameraGain.data(), sizeof(float) * 3, h);
     h = fnv(lens.data(), lens.size(), h);
-    if (look != "hncs") h = fnv(look.data(), look.size(), h);
+    h = fnv(look.data(), look.size(), h);
+    if (look.compare(0, 6, "adobe_") == 0 || look == "basic_standard") {
+        constexpr char stage[] = "AdobeP3Axis";
+        h = fnv(stage, sizeof(stage) - 1, h);
+    }
+    if (params.count("filter_base") && (look.compare(0, 4, "log_") == 0 || look == "nikon_z8")) {
+        constexpr char stage[] = "FilterInputAxis";
+        h = fnv(stage, sizeof(stage) - 1, h);
+    }
+    if (look == "hncs" || look.compare(0, 5, "hncs_") == 0) {
+        constexpr char stage[] = "ColorCorrect";
+        h = fnv(stage, sizeof(stage) - 1, h);
+    }
     for (const auto &[name, value] : params) {
         h = fnv(name.data(), name.size(), h);
         if (std::isfinite(value)) h = fnv(&value, sizeof(value), h);
@@ -585,16 +623,14 @@ std::shared_ptr<const HdrTail> hdrTailOf(const Key &key) {
     return loadLook(key.look, loaded) ? loaded.style->hdrTail(loaded.look, key) : nullptr;
 }
 
-bool decodePreviewCode(const double code[3], double lin[3]) {
-    if (!engineReady() || engineStore.builtin.size() < 2) return false;
+void decodePreviewCode(const float code[3], double lin[3]) {
     const EngineData &d = engineStore;
     for (int c = 0; c < 3; c++)
-        lin[c] = invertTable(d.builtin.data(), int(d.builtin.size()), std::min(std::max(code[c], 0.0), double(d.cap)));
-    return true;
+        lin[c] = invertTable(d.builtin.data(), int(d.builtin.size()), std::clamp(double(code[c]), 0.0, double(d.cap)));
 }
 
 bool builtinSoftCurves(int n, float *decode, float *encode) {
-    if (!engineReady() || n < 2) return false;
+    if (!ensureEngine() || n < 2) return false;
     std::lock_guard<std::mutex> lock(engineMutex);
     if (!engineOk || engineStore.builtin.size() < 2 || !(engineStore.cap > 0.0f)) return false;
     const float *tbl = engineStore.builtin.data();
@@ -611,7 +647,7 @@ bool builtinSoftCurves(int n, float *decode, float *encode) {
 }
 
 bool builtinVignetteLut(float *outCode, int w, int h) {
-    if (!engineReady()) return false;
+    if (!ensureEngine()) return false;
     std::lock_guard<std::mutex> lock(engineMutex);
     if (!engineOk || engineStore.builtin.size() < 2 || !(engineStore.cap > 0.0f) || w < 2 || h < 2) return false;
     const double cap = engineStore.cap;
@@ -728,6 +764,69 @@ bool linearLatticeScene(const Key &key, int n, double exponent, std::vector<doub
     return true;
 }
 
+// Meishe binds a 4225 x 65 RGB8 texture for each anchor. Use three
+// adjacent 33 x 33 x 33 planes for the linear P3 nodes and the last
+// row for the common HDR transform. The shader interpolates before HDR.
+static bool adobeFilter(const Renderer &renderer, const Key &key, std::vector<uint8_t> &rgb) {
+    constexpr int width = 65 * 65, plane = 33 * 33;
+    // Preserve the source binary16 exponent and mantissa. Five bits per byte
+    // leave enough separation for the linear sampler's subtexel rounding.
+    rgb.assign(width * 65 * 3, 0);
+    for (int r = 0; r < 33; ++r) for (int g = 0; g < 33; ++g) for (int b = 0; b < 33; ++b) {
+        float linear[3];
+        if (!renderer.filter({r / 32., g / 32., b / 32.}, linear)) return false;
+        auto dst = rgb.data() + 3 * (r * width + g * 33 + b);
+        for (int c = 0; c < 3; ++c) {
+            int exponent;
+            double fraction = std::frexp(linear[c], &exponent);
+            unsigned e = linear[c] == 0 ? 0 : std::max(0, exponent + 14);
+            unsigned m = e ? unsigned(fraction * 2048) - 1024 : unsigned(std::ldexp(linear[c], 24));
+            dst[c] = uint8_t(e << 3);
+            dst[3 * plane + c] = uint8_t((m >> 5) << 3);
+            dst[6 * plane + c] = uint8_t((m & 31) << 3);
+        }
+    }
+    auto put = [&](int i, uint32_t v) {
+        auto dst = rgb.data() + 3 * (64 * width + i);
+        dst[0] = uint8_t((v >> 15) << 3);
+        dst[1] = uint8_t(((v >> 10) & 31) << 3);
+        dst[2] = uint8_t(((v >> 5) & 31) << 3);
+        dst[3 * 1025] = uint8_t((v & 31) << 3);
+    };
+    for (int i = 0; i < 1024; ++i) put(i, uint32_t(std::lround(engineStore.toneCurve[i] * 1000000.0)));
+    put(1024, uint32_t(400 + std::lround(style::exposure(key) * 100)));
+    return true;
+}
+
+// Meishe .cube.rgb.bin payload, B fastest (v3).
+bool bakeFilter(const Key &key, std::vector<uint8_t> &rgb) {
+    LoadedLook loaded;
+    if (!loadLook(key.look, loaded)) return false;
+    auto renderer = loaded.style->prepare(loaded.look, key, {0.18, 0.18, 0.18});
+    if (!renderer) return false;
+    if (loaded.style->ownsKind(15)) return adobeFilter(*renderer, key, rgb);
+    constexpr int n = 65;
+    double axis[n];
+    for (int i = 0; i < n; ++i) axis[i] = renderer->filterAxis(double(i) / (n - 1));
+    rgb.resize(n * n * n * 3);
+    // The first LMT carries filter coordinates. Only the final look goes
+    // through the inverse HDR transform, just as in the direct renderer.
+    std::atomic<bool> ok{true};
+    parallelChunks(4, true, n * n * n, [&](size_t begin, size_t end) {
+        int hint = 0;
+        for (size_t i = begin; i < end; ++i) {
+            float display[3], hlg[3];
+            if (!renderer->filter({axis[i / (n * n)], axis[i / n % n], axis[i % n]}, display)) {
+                ok = false;
+                return;
+            }
+            invertOutput(engineStore, display, hlg, hint);
+            for (int c = 0; c < 3; ++c) rgb[3 * i + c] = uint8_t(std::lround(hlg[c] * 255));
+        }
+    });
+    return ok;
+}
+
 bool bake(const Key &key, std::vector<float> &lut, int threads, const std::vector<uint32_t> *only) {
     if (!engineReady()) return false;
     const EngineData &d = engineStore;
@@ -772,14 +871,17 @@ bool bake(const Key &key, std::vector<float> &lut, int threads, const std::vecto
         if (coupled) return decode(d, key, nullptr, {r / double(n - 1), g / double(n - 1), b / double(n - 1)});
         return {axis[r][0], axis[g][1], axis[b][2]};
     };
+    const bool filterBase = key.params.count("filter_base") != 0;
     const bool directHdr = (key.path == Path::Main || key.path == Path::Thumbnail) && !key.blended() && style->hdrTail(loaded.look, key);
-    auto nodeOutput = [&](int r, int g, int b, int &hint, float out[3]) {
+    auto nodeOutput = [&](int r, int g, int b, int &hint, float out[3], InverseEntry *entries = nullptr) {
         const Vec3 lin = lattice(r, g, b);
         const Vec3 scene = sensor ? xform(toSensor, lin) : frontStage(front, lin);
         if (directHdr && renderer->renderHdr(scene, out)) return;
+        if (filterBase) return renderer->render(scene, out);
         float display[3];
         renderer->render(scene, display);
-        invertOutput(d, display, out, hint);
+        if (entries) invertRepeated(d, display, out, hint, entries);
+        else invertOutput(d, display, out, hint);
     };
     if (only) {
         // The listed nodes only (index = (b * n + g) * n + r), as [node][channel].
@@ -797,11 +899,13 @@ bool bake(const Key &key, std::vector<float> &lut, int threads, const std::vecto
     auto worker = [&]() {
         if (low) yieldToCamera();
         int hint = 0;
+        std::unique_ptr<InverseEntry[]> entries;
+        if (low && sensor && !filterBase) entries = std::make_unique<InverseEntry[]>(kInverseSlots);
         for (int b; (b = next.fetch_add(1)) < n;) {
             for (int g = 0; g < n; g++) {
                 for (int r = 0; r < n; r++) {
                     float out[3];
-                    nodeOutput(r, g, b, hint, out);
+                    nodeOutput(r, g, b, hint, out, entries.get());
                     size_t index = (size_t(b) * n + g) * n + r;
                     for (int c = 0; c < 3; c++) lut[size_t(c) * n * n * n + index] = out[c];
                 }
@@ -868,20 +972,6 @@ std::shared_ptr<const std::vector<double>> nodeLuma(const EngineData &d, const K
         entry = luma;
     }
     return entry;
-}
-
-// body(begin, end) over [0, count) in chunks, on `threads` threads.
-template <typename F>
-void parallelChunks(int threads, bool low, size_t count, F &&body) {
-    constexpr size_t kChunk = 4096;
-    std::atomic<size_t> next{0};
-    auto worker = [&]() {
-        if (low) yieldToCamera();
-        for (size_t begin; (begin = next.fetch_add(kChunk)) < count;) body(begin, std::min(begin + kChunk, count));
-    };
-    std::vector<std::thread> pool;
-    for (int i = 0; i < threads; i++) pool.emplace_back(worker);
-    for (auto &t : pool) t.join();
 }
 
 }  // namespace
@@ -992,16 +1082,15 @@ static const std::vector<uint32_t> &previewNodes() {
     return nodes;
 }
 
-double previewDistance(const Key &a, const Key &b) {
-    std::vector<float> ta, tb;
-    if (!bake(a, ta, 1, &previewNodes()) || !bake(b, tb, 1, &previewNodes())) return 1e9;
-    std::vector<float> error(ta.size());
-    for (size_t i = 0; i < ta.size(); i++) error[i] = std::fabs(ta[i] - tb[i]) * 1023.0f;
-    size_t at = size_t(double(error.size()) * 0.99);
-    std::nth_element(error.begin(), error.begin() + at, error.end());
-    return error[at];
+bool previewSamples(const Key &key, std::vector<float> &samples) {
+    // Stock tables are fixed for a given look. No frame-dependent nodes to compare.
+    const Style *style = styleForId(key.look);
+    if (style && style->servesTables()) {
+        samples.clear();
+        return true;
+    }
+    return bake(key, samples, 1, &previewNodes());
 }
-
 
 // MCOLKEYA: magic, path, CCT, CCM, the frame's AWB gains (R, G, B; all 0 when unknown), lux flag, look name, tone and colour
 // weights, lens name, then the style settings: count, and for each a name (length-prefixed) and a float. Written by MasterColor.java.
@@ -1096,14 +1185,6 @@ void masterColorSetNativeVignette(bool on) {
 bool masterColorFilmPhysicalVignette(const std::string &, const mastercolor::Params &params) {
     auto it = params.find("vignette");
     return it != params.end() && it->second > 0.5f;
-}
-
-bool masterColorOpticalVignette() {
-    std::string look;
-    float tw = 1, cw = 1;
-    mastercolor::Params params;
-    masterColorLook(look, tw, cw, params);
-    return masterColorFilmPhysicalVignette(look, params);
 }
 
 #ifdef __ANDROID__

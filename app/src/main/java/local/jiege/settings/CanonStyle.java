@@ -7,7 +7,7 @@ final class CanonStyle extends MasterStyle {
     private static final Choice STYLE = new Choice("照片风格", "master_look_canon", CANON_IDS, CANON_LABELS, null, ALWAYS);
 
     CanonStyle() {
-        super(4, "Canon", "佳能 EOS R5 照片风格");
+        super(MasterStyles.STYLE_CANON, "Canon", "佳能 EOS R5 照片风格");
     }
 
     @Override public Choice[] choices() {

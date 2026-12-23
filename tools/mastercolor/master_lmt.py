@@ -44,6 +44,7 @@ LUX_BLEND_THRESHOLD = 280                  # kernel: (luxIndex > 280) ? mix(...)
 
 HLG_A, HLG_B, HLG_C = 0.17883277, 0.28466892, 0.55991073
 W601 = np.array([0.299, 0.587, 0.114])
+W2020 = np.array([0.2627, 0.678, 0.0593])
 P3_LUMA = E.P3_TO_XYZ[1]
 P3_TO_XYZ = E.P3_TO_XYZ
 XYZ_TO_P3 = E.XYZ_TO_P3
@@ -63,6 +64,12 @@ def hlg_oetf(e):
 def srgb_enc(x):
     x = np.clip(x, 0, None)
     return np.where(x < 0.0030412825601275209, 12.92 * x, 1.0550107189475866 * x ** (1 / 2.4) - 0.0550107189475866)
+
+
+def srgb_dec(u):
+    u = np.clip(u, 0, 1)
+    a, c = 1.0550107189475866, 12.92
+    return np.where(u < c * 0.0030412825601275209, u / c, ((u + (a - 1.0)) / a) ** 2.4)
 
 
 # ---------------------------------------------------------------- LMT input encodings
@@ -141,25 +148,37 @@ def scene_p3(linear, ccm, cct, lens):
 
 # ---------------------------------------------------------------- output
 def invert_output(T):
-    """Display-linear P3 target -> LMT output h through the verified HDRT master model."""
+    """Display-linear P3 target -> LMT output h through the verified HDRT master model (with BT.2020 HLG OOTF)."""
     T = np.clip(T, 0, 1)
-    target = srgb_enc(T) @ W601
+    E = srgb_enc(T)
+    target = E @ W601
+    max_e = np.maximum(E.max(axis=-1), 1e-12)
     lo = np.zeros(T.shape[:-1])
-    hi = np.full(T.shape[:-1], 8.0)
-    for _ in range(40):
-        s = (lo + hi) / 2
-        h = np.clip(hlg_oetf(s[..., None] * T), 0, 1)
+    hi = 1.0 / max_e
+    for _ in range(30):
+        a = (lo + hi) * 0.5
+        v = srgb_dec(a[..., None] * E)
+        g = np.maximum(v @ W2020, 1e-18)[..., None]
+        lin = np.where(g > 1e-18, v * (g ** (-1.0 / 6.0)), 0.0)
+        h = np.clip(hlg_oetf(lin), 0, 1)
         y = TONECURVE[np.round(h * 1023).astype(np.int64)] @ W601
         up = y < target
-        lo = np.where(up, s, lo)
-        hi = np.where(up, hi, s)
-    return np.clip(hlg_oetf(((lo + hi) / 2)[..., None] * T), 0, 1)
+        lo = np.where(up, a, lo)
+        hi = np.where(up, hi, a)
+    a = (lo + hi) * 0.5
+    v = srgb_dec(a[..., None] * E)
+    g = np.maximum(v @ W2020, 1e-18)[..., None]
+    lin = np.where(g > 1e-18, v * (g ** (-1.0 / 6.0)), 0.0)
+    return np.where((max_e <= 1e-12)[..., None], 0.0, np.clip(hlg_oetf(lin), 0, 1))
 
 
 def hdrt(h):
     """HDRTransform master (pointwise part): LMT output -> SDR display RGB (sRGB-coded, P3)."""
     h = np.clip(h, 0, 1)
-    dark = srgb_enc(np.clip(hlg_inv(h), 0, 1))
+    lin = hlg_inv(h)
+    g = np.maximum(lin @ W2020, 0.0)[..., None]
+    lin_ootf = np.clip(lin * np.where(g > 0.0, g ** 0.2, 0.0), 0, 1)
+    dark = srgb_enc(lin_ootf)
     dy = np.clip(dark @ W601, 0, 1)
     gain = dark / (dy[..., None] + 1e-4)
     return np.clip((TONECURVE[np.round(h * 1023).astype(np.int64)] @ W601)[..., None] * gain, 0, 1)

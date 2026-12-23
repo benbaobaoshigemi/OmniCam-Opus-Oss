@@ -12,6 +12,7 @@ import androidx.compose.foundation.OverscrollEffect
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import local.jiege.settings.NikonRecipes
+import local.jiege.settings.NikonStyle
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -88,11 +92,12 @@ import kotlinx.coroutines.withContext
 import local.jiege.settings.MasterFilterStore
 import local.jiege.settings.ModuleSettings
 
-private enum class FilterChip(val label: String) {
+internal enum class FilterChip(val label: String) {
     ALL("全部"),
     PRESET("我的预设"),
     IMPORTED("导入"),
     HIDDEN("已隐藏"),
+    BUILTIN("内置"),
 }
 
 private enum class MoreAction { BACKUP, RESTORE, RESET }
@@ -171,11 +176,15 @@ internal fun MasterFilterScreen(
     onChipOrdinalChange: (Int) -> Unit = {},
     settings: SettingsStore,
     actions: FilterScreenActions,
-    onOpenSoftLight: () -> Unit,
-    onOpenOpticalVignette: () -> Unit,
+    onOpenSoftLight: () -> Unit = {},
+    onOpenOpticalVignette: () -> Unit = {},
+    engineStore: MasterFilterStore? = null,
+    selectedId: String? = null,
+    onSelectFilter: ((String) -> Unit)? = null,
+    engineControls: (LazyListScope.() -> Unit)? = null,
 ) {
     val context = LocalContext.current
-    val store = remember(context) { MasterFilters.store(context) }
+    val store = engineStore ?: remember(context) { MasterFilters.store(context) }
     val scope = rememberCoroutineScope()
     val rows = remember(store) {
         mutableStateListOf<MasterFilterStore.Row>().apply { addAll(store.rows()) }
@@ -262,9 +271,9 @@ internal fun MasterFilterScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(store) {
         val fresh = withContext(Dispatchers.IO) {
-            runCatching { CameraReport.fetch(context) }
+            if (engineStore == null) runCatching { CameraReport.fetch(context) }
             store.rows() to store.hasCameraList()
         }
         rows.clear()
@@ -337,12 +346,38 @@ internal fun MasterFilterScreen(
     var dragStart by remember { mutableIntStateOf(-1) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
 
-    val shown = rows.filter { it.visible }
-    val hidden = rows.filter { !it.visible }
+    LaunchedEffect(draggingId) {
+        val id = draggingId ?: return@LaunchedEffect
+        val row = rows.first { it.id == id }
+        while (true) {
+            androidx.compose.runtime.withFrameNanos { }
+            val layout = listState.layoutInfo
+            val item = layout.visibleItemsInfo.firstOrNull { it.key == id } ?: break
+            val centre = item.offset + item.size / 2f + dragOffset
+            val edge = item.size * 0.75f
+            val speed = when {
+                centre < layout.viewportStartOffset + edge -> -item.size / 9f
+                centre > layout.viewportEndOffset - edge -> item.size / 9f
+                else -> continue
+            }
+            dragOffset += listState.scrollBy(speed)
+            dragOffset -= swapUnderDrag(listState, rows, row, dragOffset)
+        }
+    }
+
+    val chips = if (engineStore == null) FilterChip.entries.filterNot { it == FilterChip.BUILTIN }
+        else listOf(FilterChip.ALL, FilterChip.BUILTIN, FilterChip.IMPORTED, FilterChip.HIDDEN)
+    val group = when (chip) {
+        FilterChip.IMPORTED -> rows.filter { it.imported }
+        FilterChip.BUILTIN -> rows.filter { !it.imported && !it.preset }
+        else -> rows
+    }
+    val shown = group.filter { it.visible }
+    val hidden = group.filter { !it.visible }
     val filteredRows = when (chip) {
         FilterChip.ALL -> emptyList()
         FilterChip.PRESET -> rows.filter { it.preset }
-        FilterChip.IMPORTED -> rows.filter { it.imported }
+        FilterChip.IMPORTED, FilterChip.BUILTIN -> group
         FilterChip.HIDDEN -> hidden
     }
 
@@ -363,7 +398,7 @@ internal fun MasterFilterScreen(
                     .padding(top = 12.dp, bottom = 4.dp),
             ) {
                 CouiSegmentedBar(
-                    labels = listOf("滤镜列表", "光效与预设"),
+                    labels = listOf("滤镜列表", if (engineControls != null) "影像调节" else "光效与预设"),
                     selectedIndex = segment,
                     onSelected = {
                         draggingId = null
@@ -375,7 +410,7 @@ internal fun MasterFilterScreen(
         }
 
         if (segment == 0) {
-            if (!hasCamera) {
+            if (!hasCamera && engineStore == null) {
                 item(key = "no_camera_hint") {
                     UiGroup {
                         UiInfoRow(
@@ -388,7 +423,7 @@ internal fun MasterFilterScreen(
             item(key = "filter_chips") {
                 Spacer(Modifier.height(10.dp))
                 CouiChipFilterBar(
-                    items = FilterChip.entries.map { CouiChipTabItem(key = it, label = it.label) },
+                    items = chips.map { CouiChipTabItem(key = it, label = it.label) },
                     selectedKey = chip,
                     onSelectedKeyChange = {
                         draggingId = null
@@ -398,7 +433,7 @@ internal fun MasterFilterScreen(
                 )
             }
 
-            if (chip == FilterChip.ALL) {
+            if (chip == FilterChip.ALL || chip == FilterChip.BUILTIN || (chip == FilterChip.IMPORTED && group.isNotEmpty())) {
                 item(key = "shown_title") {
                     UiText(
                         text = "显示中（${shown.size}）· 长按右侧拖动",
@@ -411,6 +446,8 @@ internal fun MasterFilterScreen(
                 itemsIndexed(shown, key = { _, r -> r.id }) { idx, row ->
                     FilterRow(
                         row = row,
+                        selected = selectedId == row.id,
+                        onSelect = onSelectFilter,
                         shape = groupShape(shown, row),
                         showDivider = idx < shown.lastIndex,
                         dragging = draggingId == row.id,
@@ -497,7 +534,7 @@ internal fun MasterFilterScreen(
                             UiInfoRow(
                                 title = "暂无${chip.label}",
                                 summary = when (chip) {
-                                    FilterChip.IMPORTED -> "点右上角 + 导入 Rec.709 .cube 文件"
+                                    FilterChip.IMPORTED -> if (engineStore != null) "点右上角 + 导入尼康 NP3 配方" else "点右上角 + 导入 Rec.709 .cube 文件"
                                     FilterChip.PRESET -> "相机内保存的预设会自动同步至此"
                                     else -> "当前没有隐藏的滤镜"
                                 },
@@ -511,6 +548,8 @@ internal fun MasterFilterScreen(
                     itemsIndexed(filteredRows, key = { _, r -> r.id }) { idx, row ->
                         FilterRow(
                             row = row,
+                            selected = selectedId == row.id,
+                            onSelect = onSelectFilter,
                             shape = groupShape(filteredRows, row),
                             showDivider = idx < filteredRows.lastIndex,
                             dragging = false,
@@ -531,6 +570,8 @@ internal fun MasterFilterScreen(
             item(key = "bottom_space_0") {
                 Spacer(Modifier.height(16.dp))
             }
+        } else if (engineControls != null) {
+            engineControls.invoke(this)
         } else {
             item(key = "optics_and_presets") {
                 var portraOn by remember { mutableStateOf(settings.get(ModuleSettings.MASTER_EFFECT_PORTRA)) }
@@ -692,7 +733,13 @@ internal fun MasterFilterScreen(
                 colors = CouiDialogDefaults.primaryActionColors(CouiDialogDefaults.colors(dark).destructive),
                 onClick = {
                     deleteVisible = false
-                    mutateLocal { store.deleteImported(row.id) }
+                    mutateLocal {
+                        store.deleteImported(row.id)
+                        val id = NikonRecipes.importId(row.id)
+                        if (id > 0 && settings.getInt(NikonStyle.PICK) == -id) {
+                            settings.setInt(NikonStyle.PICK, 0)
+                        }
+                    }
                 },
             ),
         )
@@ -710,6 +757,8 @@ internal fun MasterFilterScreen(
 @Composable
 private fun FilterRow(
     row: MasterFilterStore.Row,
+    selected: Boolean = false,
+    onSelect: ((String) -> Unit)? = null,
     shape: RoundedCornerShape,
     showDivider: Boolean,
     dragging: Boolean,
@@ -744,16 +793,20 @@ private fun FilterRow(
                 .padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            val selectable = onSelect != null && !row.preset && row.visible
+            Column(modifier = Modifier.weight(1f).then(
+                if (selectable) Modifier.clickable(enabled = !busy) { onSelect(row.id) } else Modifier
+            )) {
                 UiText(
                     text = row.title,
+                    color = if (selected) scheme.accent else scheme.onSurface,
                     kind = CouiTextKind.ItemTitle,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(2.dp))
                 UiText(
-                    text = row.category,
+                    text = if (selected) "当前使用 · ${row.category}" else row.category,
                     kind = CouiTextKind.ItemSummary,
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,

@@ -1,9 +1,10 @@
 // LOG: the scene encoded into a camera maker's log, then the maker's own LUTs (looks/log_*.bin, kind 20;
 // tools/mastercolor/log_engine.py). ARRI LogC3 (EI 800, AWG3) and LogC4 (AWG4), Apple Log (Rec.2020) and Apple Log 2
-// (Apple Wide Gamut), DJI D-Log (D-Gamut): the curves and gamuts as their makers publish them.
+// (Apple Wide Gamut), DJI D-Log (D-Gamut), Leica L-Log (BT.2020): the curves and gamuts as their makers publish them.
 //   type 0 file, a base: the encoding, ProPhoto D50 -> log gamut and the maker's display LUT (log -> Rec.709, BT.1886);
 //                        without one (Apple Log 2, which Apple publishes none for) the log code itself is shown as that signal.
 //   type 1 file, a look: a base name and a log -> log LUT (ARRI Look Library), applied before the display LUT.
+//   type 2 file, a look: a base name and a log -> Rec.709 LUT that stands in for the base's display LUT (the Leica Looks).
 // Setting user_lut = n (> 0) takes the user's LUT files/jiege/mastercolor/user/log_lut_<n> (MasterColor copies it from the
 // settings app; LogLutStore.java writes it): "MCLOGUSR", u32 version 1, u32 mode (0 log -> Rec.709, replacing the display
 // LUT; 1 log -> log, before it), cube. A cube is u32 n, u16[n^3 * 3] (/ 65535), red fastest.
@@ -26,7 +27,7 @@ namespace {
 
 using namespace detail;
 
-enum Encoding : uint32_t { kLogC3 = 0, kLogC4 = 1, kAppleLog = 2, kDLog = 3 };
+enum Encoding : uint32_t { kLogC3 = 0, kLogC4 = 1, kAppleLog = 2, kDLog = 3, kLLog = 4 };
 
 struct Cube {
     int n = 0;
@@ -50,14 +51,15 @@ struct LogBase {
 
 struct LogLook : Look {
     std::shared_ptr<const LogBase> base;  // type 0
-    std::string baseName;                 // type 1
-    Cube look;                            // type 1
+    std::string baseName;                 // type 1, 2
+    Cube look;                            // type 1 (log -> log), type 2 (log -> Rec.709)
+    bool display = false;                 // type 2: `look` is a display LUT
 };
 
 std::shared_ptr<LogBase> parseBase(const std::vector<uint8_t> &blob, size_t &at) {
     auto b = std::make_shared<LogBase>();
     uint32_t hasSdr = 0;
-    if (!readValue(blob, at, b->encoding) || b->encoding > kDLog || !readMat(blob, at, b->toLog) ||
+    if (!readValue(blob, at, b->encoding) || b->encoding > kLLog || !readMat(blob, at, b->toLog) ||
         !readValue(blob, at, hasSdr) || hasSdr > 1)
         return nullptr;
     b->hasSdr = hasSdr;
@@ -126,6 +128,10 @@ double encode(uint32_t encoding, double x) {
         if (x >= r0) return c * (x - r0) * (x - r0);
         return 0;
     }
+    case kLLog: {  // Leica L-Log Reference Manual: 18 % grey (0.18) lands on code 0.435
+        const double lin = std::max(x, 0.0);
+        return lin <= 0.006 ? 8.0 * lin + 0.09 : 0.27 * std::log10(1.3 * lin + 0.0115) + 0.6;
+    }
     default:  // DJI D-Log (White Paper on D-Log and D-Gamut, 2017)
         return x <= 0.0078 ? 6.025 * x + 0.0929 : std::log10(x * 0.9892 + 0.0108) * 0.256663 + 0.584555;
     }
@@ -140,30 +146,81 @@ public:
     double scale = 1;
     double fit = 1;  // 适配: the exposure that puts the 18 % grey on the standard display level (see fitGain)
 
-    bool hasDisplayLut() const { return (user && user->mode == 0) || base->hasSdr; }
+    bool baseOnly = false;
 
-    // Scene -> log code, through the look and a log -> log user LUT.
+    // All looks of one camera share the same coordinates. Preserve the
+    // range a -3 EV fit can bring back into the maker's LUT, on both sides
+    // of scene black. Keep the maker's shadow curve for positive light.
+    static constexpr int fitStops = 3;
+    static constexpr double headroom = 1 << fitStops;
+    double black = 0, blackNode = 0, axisTop = 1;
+
+    void prepareAxis() {
+        black = encode(base->encoding, 0);
+        axisTop = encode(base->encoding, decode(1) * headroom);
+        // The slope changes at scene black. Put it on a 65-cube knot.
+        blackNode = std::round(64 * black / axisTop) / 64;
+    }
+
+    double coordinate(double code) const {
+        if (code < black) return blackNode * code / black;
+        return blackNode + (code - black) * (1 - blackNode) / (axisTop - black);
+    }
+
+    double decode(double code) const {
+        double lo = -0.06, hi = 1024 * headroom;
+        for (int i = 0; i < 48; ++i) {
+            double x = (lo + hi) / 2;
+            if (encode(base->encoding, x) < code) lo = x;
+            else hi = x;
+        }
+        return hi;
+    }
+
+    double filterAxis(double u) const override {
+        if (u == blackNode) return black;
+        double code = u < blackNode ? black * u / blackNode
+                                    : black + (u - blackNode) * (axisTop - black) / (1 - blackNode);
+        double x = decode(code);
+        if (x < 0) x *= headroom;
+        return encode(base->encoding, x * scale * fit);
+    }
+
+    bool hasDisplayLut() const { return (user && user->mode == 0) || (look && look->display) || base->hasSdr; }
+
+    // Scene -> log code, before any look or user LUT.
     Vec3 logCode(const Vec3 &scene) const {
         const double s = scale * fit;
         const Vec3 pp = {scene[0] * s, scene[1] * s, scene[2] * s};
         Vec3 g = xform(base->toLog, pp);
-        Vec3 code = {encode(base->encoding, g[0]), encode(base->encoding, g[1]), encode(base->encoding, g[2])};
-        if (look && look->look.n) code = look->look.at(code);
-        if (user && user->mode == 1) code = user->cube.at(code);
-        return code;
+        for (double &x : g) {
+            if (baseOnly && x < 0) x /= headroom;
+            x = encode(base->encoding, x);
+        }
+        return g;
     }
 
-    // Scene -> linear Rec.709 light of the maker's display (BT.1886).
-    Vec3 light709(const Vec3 &scene) const {
-        Vec3 code = logCode(scene);
-        Vec3 signal = user && user->mode == 0 ? user->cube.at(code) : base->hasSdr ? base->sdr.at(code) : code;
+    Vec3 displayLight(Vec3 code) const {
+        if (look && look->look.n && !look->display) code = look->look.at(code);
+        if (user && user->mode == 1) code = user->cube.at(code);
+        Vec3 signal = user && user->mode == 0 ? user->cube.at(code)
+                      : look && look->display ? look->look.at(code)
+                      : base->hasSdr ? base->sdr.at(code) : code;
         Vec3 lin709;
         for (int c = 0; c < 3; c++) lin709[c] = std::pow(std::min(std::max(signal[c], 0.0), 1.0), 2.4);
         return lin709;
     }
 
+    bool filter(const Vec3 &code, float out[3]) const override {
+        style::clampToDisplay(pullToP3Gamut(xform(rec709ToP3, displayLight(code)), 1.0), out);
+        return true;
+    }
+
     void render(const Vec3 &scene, float out[3]) const override {
-        style::clampToDisplay(pullToP3Gamut(xform(rec709ToP3, light709(scene)), 1.0), out);
+        Vec3 code = logCode(scene);
+        if (baseOnly) {
+            for (int c = 0; c < 3; ++c) out[c] = float(std::clamp(coordinate(code[c]), 0.0, 1.0));
+        } else filter(code, out);
     }
 
     // The maker's display LUTs sit the 18 % grey near 11 % light (a dim grading room, highlight headroom); the
@@ -176,10 +233,10 @@ public:
         scale = 1;
         auto grey = [&](double gain) {
             fit = gain;
-            Vec3 l = light709({0.18, 0.18, 0.18});
+            Vec3 l = displayLight(logCode({0.18, 0.18, 0.18}));
             return (l[0] + l[1] + l[2]) / 3;
         };
-        double lo = std::log2(1.0 / 8), hi = std::log2(8.0), result = 1;
+        double lo = -fitStops, hi = fitStops, result = 1;
         if (grey(std::exp2(lo)) < target && grey(std::exp2(hi)) > target) {
             for (int i = 0; i < 40; i++) {
                 const double mid = (lo + hi) / 2;
@@ -208,9 +265,10 @@ public:
             return l->base ? l : nullptr;
         }
         uint32_t length = 0;
-        if (type != 1 || !readValue(blob, at, length) || length == 0 || length > 32 || at + length > blob.size()) return nullptr;
+        if ((type != 1 && type != 2) || !readValue(blob, at, length) || length == 0 || length > 32 || at + length > blob.size()) return nullptr;
         l->baseName.assign(reinterpret_cast<const char *>(blob.data() + at), length);
         at += length;
+        l->display = type == 2;
         return readCube(blob, at, l->look) ? l : nullptr;
     }
 
@@ -220,12 +278,14 @@ public:
         auto r = std::make_unique<LogRenderer>();
         r->base = look->base ? look->base : baseNamed(look->baseName);
         if (!r->base) return nullptr;
+        r->prepareAxis();
         if (look->look.n) r->look = look;
         int n = int(style::param(key, "user_lut", 0, 0, 1e7f));
         if (n > 0 && !(r->user = userLut(n))) return nullptr;
         r->scale = style::proPhotoGain(grey, key);
         if (!(r->scale > 0)) return nullptr;
-        if (style::param(key, "native", 0, 0, 1) < 0.5f) r->fit = r->fitGain();
+        r->baseOnly = key.params.count("filter_base") != 0;
+        if (!r->baseOnly && style::param(key, "native", 0, 0, 1) < 0.5f) r->fit = r->fitGain();
         r->rec709ToP3 = mul(inv(kP3ToXyz), kSrgbToXyz);
         return r;
     }

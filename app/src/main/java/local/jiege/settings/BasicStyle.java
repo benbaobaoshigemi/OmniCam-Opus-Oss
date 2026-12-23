@@ -14,7 +14,7 @@ final class BasicStyle extends MasterStyle {
     private static final Param[] GAMMA = {new Param("gamma", "master_basic_gamma", "Gamma 值", "", 100, 100, 400, 240)};
 
     BasicStyle() {
-        super(10, "基础", "场景色彩经 Adobe Standard 标定后，只套一条传输曲线");
+        super(MasterStyles.STYLE_BASIC, "基础", "场景色彩经 Adobe Standard 标定后，只套一条传输曲线");
     }
 
     @Override public Choice[] choices() {

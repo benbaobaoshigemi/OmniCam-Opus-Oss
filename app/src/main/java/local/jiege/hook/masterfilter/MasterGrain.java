@@ -2,7 +2,10 @@ package local.jiege.hook.masterfilter;
 
 import android.app.Activity;
 import android.content.Context;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -15,7 +18,9 @@ import android.widget.ImageView;
 import android.widget.RelativeLayout;
 import android.widget.TextView;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -120,6 +125,55 @@ final class MasterGrain {
 
     private MasterGrain() {}
 
+    private static void keepEffectsAboveFilterMask(Symbols symbols) {
+        Field radius = symbols.field("EffectContainer.backgroundRadius");
+        List<Field> backgrounds = symbols.all("EffectContainer.backgroundBounds");
+        class MaskDraw extends XC_MethodHook {
+            private final Path outline = new Path();
+            private final RectF rect = new RectF();
+            private final int[] rowPosition = new int[2];
+            private final int[] maskPosition = new int[2];
+            private WeakReference<View> mask = new WeakReference<>(null);
+
+            @Override protected void beforeHookedMethod(MethodHookParam param) throws IllegalAccessException {
+                View view = (View) param.thisObject;
+                mask = new WeakReference<>(view);
+                View effects = (View) row;
+                if (effects == null || !effects.isShown() || effects.getRootView() != view.getRootView()) return;
+                effects.getLocationInWindow(rowPosition);
+                view.getLocationInWindow(maskPosition);
+                outline.rewind();
+                int corner = radius.getInt(effects);
+                for (Field field : backgrounds) {
+                    rect.set((RectF) field.get(effects));
+                    rect.offset(rowPosition[0] - maskPosition[0], rowPosition[1] - maskPosition[1]);
+                    outline.addRoundRect(rect, corner, corner, Path.Direction.CW);
+                }
+                Canvas canvas = (Canvas) param.args[0];
+                param.setObjectExtra("maskCanvasSave", canvas.save());
+                canvas.clipOutPath(outline);
+            }
+
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                Integer save = (Integer) param.getObjectExtra("maskCanvasSave");
+                if (save != null) ((Canvas) param.args[0]).restoreToCount(save);
+            }
+
+            void invalidate() {
+                View view = mask.get();
+                if (view != null && view.isShown()) view.invalidate();
+            }
+        }
+        MaskDraw maskDraw = new MaskDraw();
+        XposedBridge.hookMethod(symbols.method("FilterMask.draw"), maskDraw);
+        XposedBridge.hookMethod(symbols.method("EffectContainer.updateBounds"), new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (param.thisObject == row) maskDraw.invalidate();
+            }
+        });
+    }
+
+
     static void install(ClassLoader classLoader) {
         final Symbols symbols = Symbols.get();
         XposedBridge.hookAllConstructors(symbols.cls("FilterNames"), new XC_MethodHook() {
@@ -166,6 +220,7 @@ final class MasterGrain {
                     symbols.call("EffectContainer.updateBounds", row);
                 }
             });
+        Log.guard(TAG, "filter mask stacking", () -> keepEffectsAboveFilterMask(symbols));
         XposedBridge.hookMethod(symbols.method("EffectItemView.onClick"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 Object item = symbols.get("EffectItemView.item", param.thisObject);
@@ -328,7 +383,7 @@ final class MasterGrain {
 
     /** The 胶片 colour style lays its own grain and halation at the filter node. */
     private static boolean filmSpatial() {
-        MasterStyle style = MasterStyles.byIndex(Settings.getInt(ModuleSettings.MASTER_LOOK));
+        MasterStyle style = MasterStyles.byStoredId(Settings.getInt(ModuleSettings.MASTER_LOOK));
         if (Settings.getInt(ModuleSettings.MASTER_LOOK_MODE) == MasterStyles.MODE_BLEND && !style.blendable()) return false;
         return style instanceof FilmStyle && FilmStyle.spatial(Settings::getInt);
     }
@@ -337,7 +392,7 @@ final class MasterGrain {
     private static boolean hncsGrain() {
         if (!MasterColor.inMaster()) return false;
         boolean blend = Settings.getInt(ModuleSettings.MASTER_LOOK_MODE) == MasterStyles.MODE_BLEND;
-        MasterStyle style = MasterStyles.byIndex(Settings.getInt(ModuleSettings.MASTER_LOOK));
+        MasterStyle style = MasterStyles.byStoredId(Settings.getInt(ModuleSettings.MASTER_LOOK));
         if (blend && !style.blendable()) return false;
         int tone = blend ? Settings.getInt(ModuleSettings.MASTER_BLEND_TONE) : 100;
         int colour = blend ? Settings.getInt(ModuleSettings.MASTER_BLEND_COLOUR) : 100;
@@ -348,7 +403,7 @@ final class MasterGrain {
     private static boolean x100viGrain() {
         if (!MasterColor.inMaster()) return false;
         boolean blend = Settings.getInt(ModuleSettings.MASTER_LOOK_MODE) == MasterStyles.MODE_BLEND;
-        MasterStyle style = MasterStyles.byIndex(Settings.getInt(ModuleSettings.MASTER_LOOK));
+        MasterStyle style = MasterStyles.byStoredId(Settings.getInt(ModuleSettings.MASTER_LOOK));
         if (blend && !style.blendable()) return false;
         int tone = blend ? Settings.getInt(ModuleSettings.MASTER_BLEND_TONE) : 100;
         int colour = blend ? Settings.getInt(ModuleSettings.MASTER_BLEND_COLOUR) : 100;
@@ -361,7 +416,7 @@ final class MasterGrain {
         boolean hncs = hncsGrain();
         boolean x100vi = x100viGrain();
         if (filmSpatial() || hncs || x100vi) {
-            if (hncs || x100vi) SoftLight.syncHncsGrain(true);
+            if (hncs || x100vi) SoftLight.syncMasterFilmGrain(true);
             XposedHelpers.setFloatField(tag, "mbFilterGainAmount", 0.0f);
             Log.i(TAG, "capture " + XposedHelpers.getObjectField(tag, "mFilterType") + ": " + (x100vi ? "x100vi" : (hncs ? "hncs" : "film")) + " grain, Meishe grain off");
             return;
@@ -402,7 +457,7 @@ final class MasterGrain {
                         boolean x100vi = x100viGrain();
                         int amount = stored(symbols, AMOUNT_KEY, type);
                         if (amount <= 0 && !film && !hncs && !x100vi) return;
-                        if (hncs || x100vi) SoftLight.syncHncsGrain(true);
+                        if (hncs || x100vi) SoftLight.syncMasterFilmGrain(true);
                         int size = stored(symbols, SIZE_KEY, type);
                         if (size == UNSET) size = defaults(type)[1];
                         Object meta = param.getResult();

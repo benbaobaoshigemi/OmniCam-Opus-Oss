@@ -111,8 +111,13 @@ public final class WatermarkSeriesUnlock {
     }
 
     private static Field fieldOfType(Class<?> cls, Class<?> type) {
+        return fieldOfType(cls, type, 0);
+    }
+
+    /** The index-th instance field of that type, in declaration order. */
+    private static Field fieldOfType(Class<?> cls, Class<?> type, int index) {
         for (Field field : cls.getDeclaredFields()) {
-            if (!Modifier.isStatic(field.getModifiers()) && field.getType() == type) {
+            if (!Modifier.isStatic(field.getModifiers()) && field.getType() == type && index-- == 0) {
                 field.setAccessible(true);
                 return field;
             }
@@ -125,23 +130,32 @@ public final class WatermarkSeriesUnlock {
         return -1;
     }
 
-    /** The device block (WatermarkDevice): name, sub-watermark type, hasselblad photo, LUMO photo. */
+    /**
+     * The device block (WatermarkDevice): hasselblad photo, name, sub-watermark type, LUMO photo, English name,
+     * whether the English name is used. The marked copy keeps the original's English name and its use flag.
+     */
     private static final class Device {
         final Constructor<?> constructor;
         final Field name;
         final Field subType;
+        final Field englishName;
+        final Field useEnglishName;
 
-        private Device(Constructor<?> constructor, Field name, Field subType) {
+        private Device(Constructor<?> constructor, Field name, Field subType, Field englishName, Field useEnglishName) {
             this.constructor = constructor;
             this.name = name;
             this.subType = subType;
+            this.englishName = englishName;
+            this.useEnglishName = useEnglishName;
         }
 
         static Device of(Class<?> cls) {
             try {
-                Constructor<?> constructor = cls.getDeclaredConstructor(String.class, int.class, boolean.class, boolean.class);
+                Constructor<?> constructor = cls.getDeclaredConstructor(
+                    boolean.class, String.class, int.class, boolean.class, String.class, boolean.class);
                 constructor.setAccessible(true);
-                return new Device(constructor, fieldOfType(cls, String.class), fieldOfType(cls, int.class));
+                return new Device(constructor, fieldOfType(cls, String.class, 0), fieldOfType(cls, int.class),
+                    fieldOfType(cls, String.class, 1), fieldOfType(cls, boolean.class, 2));
             } catch (Throwable error) {
                 return null;
             }
@@ -151,7 +165,9 @@ public final class WatermarkSeriesUnlock {
             String deviceName = device != null ? (String) name.get(device) : null;
             if (blank(deviceName)) deviceName = marketName();
             int type = device != null ? subType.getInt(device) : 0;
-            return constructor.newInstance(deviceName, type, true, true);
+            String english = device != null ? (String) englishName.get(device) : null;
+            boolean useEnglish = device != null && useEnglishName.getBoolean(device);
+            return constructor.newInstance(true, deviceName, type, true, blank(english) ? deviceName : english, useEnglish);
         }
     }
 

@@ -1,4 +1,4 @@
-"""Builds module/payload/algo/libmsnativefilter.so from the stock Meishe library of the current ROM.
+"""Builds module/system/odm/lib64/libmsnativefilter.so from the stock Meishe library of the current ROM.
 
 The fisheye base layer and the newer ROM's fisheye (docs/MODULE.md, "POP 鱼眼"):
   * 18 embedded QSB shaders (preview, thumbnails, LightFlow) and the GL YUV shader of CompoundLut::RenderEffectYuvGps
@@ -42,7 +42,7 @@ PROJECT = HERE.parent
 PHONE_SO = refs.PULLED_LIBS / "libmsnativefilter-pma110.so"
 STOCK_MD5 = "008b8ed9cc761f08574672c83f653ed8"
 ASM_SRCS = [HERE / "algo" / "fisheye_base.S", HERE / "algo" / "soft_focus.S", HERE / "algo" / "lightflow_vertical.S"]
-OUT_SO = PROJECT / "module/payload/algo/libmsnativefilter.so"
+OUT_SO = PROJECT / "module/system/odm/lib64/libmsnativefilter.so"
 NDK = Path(os.environ.get("ANDROID_NDK", Path.home() / "AppData/Local/Android/Sdk/ndk/29.0.14206865"))
 NDK_BIN = str(NDK / "toolchains/llvm/prebuilt/windows-x86_64/bin")
 

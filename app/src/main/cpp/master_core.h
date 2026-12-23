@@ -55,6 +55,8 @@ struct Key {
 // looks/ next to it on first use.
 bool loadEngine(const std::string &path, std::string *error);
 bool engineReady();
+bool ensureEngine();
+bool bakeFilter(const Key &key, std::vector<uint8_t> &rgb);
 
 constexpr int kLutSize = 64;
 
@@ -72,8 +74,8 @@ double lmtInputCap();
 double sensorHeadroom();
 // The tail of the key's look (Style::hdrTail); null for a blended key and for a look without an HDR master.
 std::shared_ptr<const HdrTail> hdrTailOf(const Key &key);
-// Decodes one preview LMT input code (RGB in [0, 1]) to post-CCM linear light using the builtin curve.
-bool decodePreviewCode(const double code[3], double lin[3]);
+// After sceneGreyLuminance has acquired the immutable engine, decode each preview window without locking again.
+void decodePreviewCode(const float code[3], double lin[3]);
 // Precomputes a 2D vignette transfer LUT [cos4 row j in 0..h-1][code col i in 0..w-1] in [0, 1] using the full builtin curve.
 bool builtinVignetteLut(float *outCode, int w, int h);
 // The builtin curve as two tables of n samples for the preview soft light: decode[i] the linear light (the clip at 1) of code
@@ -111,8 +113,7 @@ bool warmLook(const Key &key, bool background);
 // The same from the key's bytes (MCOLKEYA).
 bool readKeyBytes(const uint8_t *data, size_t size, Key &key);
 
-// How far apart two keys' tables are, in 10-bit codes: the 99th percentile of the difference over a lattice
-// of mid-tone and highlight nodes (every sixth step, about 1000 nodes), each baked exactly.
-double previewDistance(const Key &a, const Key &b);
+// Mid-tone and highlight samples for preview comparison, in node-major RGB order.
+bool previewSamples(const Key &key, std::vector<float> &samples);
 
 }  // namespace mastercolor

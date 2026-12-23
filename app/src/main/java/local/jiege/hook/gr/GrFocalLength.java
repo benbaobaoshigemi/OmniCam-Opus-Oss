@@ -22,7 +22,17 @@ final class GrFocalLength {
     private static final String TAG = "RicohGrPort";
     private static final String ZOOM_BAR = "com.oplus.camera.feature.zoom.view.ZoomSeekBar";
 
+    private static final java.util.Set<String> REPORTED_CAPABILITIES =
+        java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     private GrFocalLength() {}
+
+    private static void unavailable(String operation, Throwable cause) {
+        if (REPORTED_CAPABILITIES.add(operation)) {
+            Log.e(TAG, "GR focal length: " + operation + "; keeping host fallback where available",
+                cause == null ? new IllegalStateException(operation) : cause);
+        }
+    }
 
     static void install(final ClassLoader classLoader) {
         final Symbols symbols = Symbols.get();
@@ -44,7 +54,8 @@ final class GrFocalLength {
                 try {
                     labelInMillimetres(symbols, param.thisObject);
                     symbols.call("Zoom.relabel", param.thisObject);
-                } catch (Throwable ignored) {
+                } catch (Throwable error) {
+                    unavailable("initial label refresh", error);
                 }
             }
         });
@@ -66,7 +77,8 @@ final class GrFocalLength {
         Log.guard(TAG, "zoom chip index", () -> XposedBridge.hookMethod(symbols.method("Zoom.chipIndex"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 if (isMillimetreBar(symbols, param.thisObject)) {
-                    param.setResult(chipIndex(symbols, param.thisObject, (Float) param.args[0]));
+                    Integer index = chipIndex(symbols, param.thisObject, (Float) param.args[0]);
+                    if (index != null) param.setResult(index); // 0 is an actual first chip; null leaves the host in charge.
                 }
             }
         }));
@@ -95,7 +107,9 @@ final class GrFocalLength {
                         if (text != null) {
                             drawUnitText.invoke(param.thisObject, param.args[0], param.args[1], param.args[2], param.args[3], bareNumber(text));
                         }
-                    } catch (Throwable ignored) {
+                    } catch (Throwable error) {
+                        unavailable("draw focal label", error);
+                        return;
                     }
                     param.setResult(null);
                 }
@@ -111,7 +125,8 @@ final class GrFocalLength {
                 try {
                     symbols.set("Zoom.iconBitmap", param.thisObject, null);
                     symbols.set("Zoom.labelBitmap", param.thisObject, null);
-                } catch (Throwable ignored) {
+                } catch (Throwable error) {
+                    unavailable("clear cached focal labels", error);
                 }
             }
         };
@@ -134,7 +149,8 @@ final class GrFocalLength {
                         alpha.setInt(param.thisObject, 255);
                     }
                     symbols.field("ZoomBase.labelVisible").setBoolean(param.thisObject, true);
-                } catch (Throwable ignored) {
+                } catch (Throwable error) {
+                    unavailable("pin focal label opacity", error);
                 }
             }
         }));
@@ -153,7 +169,8 @@ final class GrFocalLength {
                 try {
                     Object zoomBar = symbols.get("ZoomUi.bar", param.thisObject);
                     if (zoomBar != null && bar.isInstance(zoomBar)) labelInMillimetres(symbols, zoomBar);
-                } catch (Throwable ignored) {
+                } catch (Throwable error) {
+                    unavailable("find zoom bar", error);
                 }
             }
         }));
@@ -183,6 +200,7 @@ final class GrFocalLength {
         try {
             return "mm".equals(symbols.get("Zoom.unit", bar));
         } catch (Throwable error) {
+            unavailable("read zoom label unit", error);
             return false;
         }
     }
@@ -190,7 +208,8 @@ final class GrFocalLength {
     private static void labelInMillimetres(Symbols symbols, Object bar) {
         try {
             symbols.set("Zoom.unit", bar, "mm");
-        } catch (Throwable ignored) {
+        } catch (Throwable error) {
+            unavailable("write zoom label unit", error);
         }
     }
 
@@ -199,33 +218,72 @@ final class GrFocalLength {
     }
 
     /** Index of the last chip (stop list, chip map) whose stop does not exceed the zoom. */
-    private static int chipIndex(Symbols symbols, Object bar, float zoom) {
-        List<?> stops = null;
+    private static Integer chipIndex(Symbols symbols, Object bar, float zoom) {
+        final List<?> stops;
         try {
             Object value = symbols.get("Zoom.stops", bar);
-            if (value instanceof List) stops = (List<?>) value;
-        } catch (Throwable ignored) {
+            if (!(value instanceof List<?> list)) {
+                unavailable("zoom stop list unavailable", null);
+                return null;
+            }
+            if (list.isEmpty()) return null; // Valid list; view has no stops yet.
+            stops = list;
+        } catch (Throwable error) {
+            unavailable("zoom stop list unavailable", error);
+            return null;
         }
-        int chipCount = 10;
+        final int chipCount;
         try {
             Object chips = symbols.get("Zoom.chips", bar);
-            if (chips instanceof Map) chipCount = ((Map<?, ?>) chips).size();
-            else if (chips instanceof List) chipCount = ((List<?>) chips).size();
-        } catch (Throwable ignored) {
+            if (chips instanceof Map<?, ?> map) chipCount = map.size();
+            else if (chips instanceof List<?> list) chipCount = list.size();
+            else {
+                unavailable("zoom chip collection unavailable", null);
+                return null;
+            }
+        } catch (Throwable error) {
+            unavailable("zoom chip collection unavailable", error);
+            return null;
         }
+        if (chipCount == 0) return null; // Valid collection; view has no chips yet.
         // The 1.2.4 port read this stop through a field name that never existed, so 0.6 always applied.
         float ultraWideStop = 0.6f;
-        if (stops == null) return 0;
-        int index = 0;
+        // The first main-camera chip stands for the whole 23-28-35 loop, but its stop is the 28 mm default.
+        // Zooming to the 23 mm end (below that stop) would put the bar on the ultra-wide chip and the tap
+        // handler would snap the zoom back to the chip's own stop, so that chip starts at the loop's first zoom.
+        float loopStart = loopStartZoom(symbols);
+        boolean loopChipSeen = false;
+        Integer index = null;
         for (int i = 0; i < stops.size() && i < chipCount; i++) {
             Object value = stops.get(i);
             if (!(value instanceof Float)) continue;
             float stop = (Float) value;
+            // "At or above" the loop start: with 23 mm as the default the first main chip already sits on the
+            // loop start, and must still count as the loop chip (else the next chip, 47 mm, takes its place).
+            if (!loopChipSeen && loopStart > ultraWideStop && stop >= loopStart - 0.001f) {
+                loopChipSeen = true;
+                stop = loopStart;
+            }
             // Condition kept verbatim from the original port.
             boolean passUltraWideStop = Float.compare(stop, ultraWideStop) == 0 && zoom >= 1.0f && zoom < stop;
-            if (!passUltraWideStop && Float.compare(stop, zoom) > 0) break;
+            if (!passUltraWideStop && Float.compare(stop, zoom) > 0) return index == null ? 0 : index;
             index = i;
         }
         return index;
+    }
+
+    /** Smallest zoom of the 23-28-35 focal-length loop (the first wide-camera zoom value), 0 when unknown. */
+    private static float loopStartZoom(Symbols symbols) {
+        try {
+            Object list = symbols.call("CameraConfig.list", null, "com.oplus.available.wide.zoomvalues");
+            if (list instanceof List && !((List<?>) list).isEmpty()) {
+                String first = String.valueOf(((List<?>) list).get(0));
+                int paren = first.indexOf('(');
+                return Float.parseFloat((paren < 0 ? first : first.substring(0, paren)).trim());
+            }
+        } catch (Throwable error) {
+            unavailable("read wide-camera loop start", error);
+        }
+        return 0f;
     }
 }

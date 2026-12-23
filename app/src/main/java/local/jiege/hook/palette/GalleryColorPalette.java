@@ -2,23 +2,16 @@ package local.jiege.hook.palette;
 
 import dalvik.system.BaseDexClassLoader;
 import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import local.jiege.hook.common.Log;
-import local.jiege.hook.common.Symbols;
 
 /**
- * Gallery process (com.coloros.gallery3d): palette editing in the photo editor ("色彩风格": style
- * list, palette panel, re-edit of the camera's filter + palette from the photo's filter.info).
- *
- * One gap on this device: feature_is_support_color_palette requires ro.product.first_api_level >= 37
- * (this device shipped with 36); every other term holds. The hook answers true for that one switch.
- * The system com.oplus.camera.unit.sdk.jar carries the palette mode and renders through the APS
- * texture entry. Which photos the editor treats as palette photos: GalleryPaletteScope.
+ * Gallery process (com.coloros.gallery3d): the module's additions to the ROM's palette editor ("色彩风格").
+ * The palette mode, its feature switch and the APS texture entry are the ROM's own; the hooks here add the
+ * module's filters to the style lists (GalleryFilters) and handle master photos (GalleryPaletteScope).
  */
 public final class GalleryColorPalette {
     private static final String TAG = "GalleryColorPalette";
-    private static final String FEATURE = "feature_is_support_color_palette";
     private static final String SDK_JAR = "com.oplus.camera.unit.sdk.jar";
 
     private GalleryColorPalette() {}
@@ -26,17 +19,7 @@ public final class GalleryColorPalette {
     /** Before anything in the gallery touches the camera unit SDK. */
     public static void installGallery(ClassLoader classLoader) {
         if (!hookSdkLoader(classLoader)) return;
-        try {
-            XposedBridge.hookMethod(Symbols.get().method("Config.getBoolean"), new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    if (FEATURE.equals(param.args[0])) param.setResult(Boolean.TRUE);
-                }
-            });
-            GalleryPaletteScope.install(classLoader);
-            Log.i(TAG, "gallery palette editor enabled");
-        } catch (Throwable error) {
-            Log.e(TAG, "gallery palette switch hook failed", error);
-        }
+        GalleryPaletteScope.install(classLoader);
     }
 
     /**

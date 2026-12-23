@@ -24,14 +24,15 @@
 
 | 来源 | 机器与版本 |
 |---|---|
-| `pma110` | OPPO Find X9 Ultra（PMA110），系统 17.0.1.200 |
+| `pma110` | OPPO Find X9 Ultra（PMA110），系统 17.0.2.300 |
+| `pma110-1200` | 同一台机器的上一版系统 17.0.1.200，只取 `libmsnativefilter.so`：新版系统的美摄库删掉了 POP 专用效果 |
 | `pmw110` | OPPO Find X10（PMW110），PMW110_11.A.01_001_202609190059 |
 | `rmx5200` | realme RMX5200，RMX5200_11_A.01 |
 | `x8u` | OPPO Find X8 Ultra |
 | `cph2745` | OPPO CPH2745 |
 | `xiaomi17u` | 小米 17 Ultra |
 | `ndk` | Android NDK，路径为 NDK 目录内的相对路径（首段是版本号） |
-| `module` | 本模块的另一个文件，先重建它再派生（`unlock25mp/`、`face200m/` 里的配置都从 `payload/` 下的配置派生） |
+| `module` | 本模块的另一个文件，先重建它再派生（`unlock25mp/`、`face200m/` 里的配置都从 `system/odm/etc/camera/config/` 下的配置派生） |
 
 ## 重建与核对
 
@@ -45,7 +46,7 @@ python tools/stock_diff.py check
 - `apply`：从 `stock/originals` 与补丁重建成品写回 `module/`，逐项核对哈希；`--into 目录` 写到别处，`--only 片段` 只处理 `out` 含该片段的项。
 - `check`：逐项从原件重建，与仓库里的成品比对。
 
-`build` 项不在这里生成：`libBasicTonePhoto.so` 由 `tools/basictone_router/build.py` 构建，`monopan_helper` 由 `app/src/main/cpp/CMakeLists.txt` 随应用构建。
+`build` 项不在这里生成：`monopan_helper` 由模块发布流程在本轮独立暂存目录构建并装包，普通应用构建不会写入 `module/payload/monopan`。
 
 ## 改了厂商文件之后
 
@@ -59,4 +60,4 @@ python tools/stock_diff.py make
 
 ## 不在清单里的载荷
 
-`payload/master_color`（大师色彩表）、`meishe_lut`（滤镜 LUT）等由 `tools/` 下的脚本从本仓库数据生成。水印与画框素材（`leica_watermark`、`leica_series`、`more_series`、`phocus_watermark`、`pld_watermark`、`watermark_drawables`、`apk_resources`、`earth_explorer`、`watermark_master_styles`）尚未逐项登记来源。
+`payload/master_color`（大师色彩表）、`system/odm/etc/camera/meishe_lut`（滤镜 LUT）等由 `tools/` 下的脚本从本仓库数据生成。水印与画框素材（`leica_watermark`、`leica_series`、`more_series`、`phocus_watermark`、`pld_watermark`、`watermark_drawables`、`apk_resources`、`earth_explorer`、`watermark_master_styles`）尚未逐项登记来源。

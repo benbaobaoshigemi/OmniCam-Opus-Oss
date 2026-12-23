@@ -106,6 +106,17 @@ public abstract class MasterStyle {
             this.max = max;
             this.def = def;
         }
+
+        public String display(int raw) {
+            if ("wb_kelvin".equals(id)) return LeicaWb.kelvinAt(raw) + unit;
+            if ("color_chrome".equals(id) || "color_chrome_blue".equals(id))
+                return new String[]{"关闭", "弱", "强"}[raw];
+            if ("dr".equals(id)) return raw == 0 ? "DR100" : "DR200";
+            if (scale == 1 || "%".equals(unit))
+                return (step > 0 && raw > 0 ? "+" : "") + raw + unit;
+            if (step > 0 && raw == 0) return "0" + unit;
+            return String.format(java.util.Locale.ROOT, step > 0 ? "%+.1f" : "%.2f", (double) raw / scale) + unit;
+        }
     }
 
     protected static final Choice[] NO_CHOICES = {};

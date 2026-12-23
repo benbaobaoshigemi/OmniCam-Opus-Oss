@@ -371,9 +371,6 @@ class Packed:
         elif self.kind == 17:
             import m10r_engine as M
             self.params = M.decode(b)
-        elif self.kind == 11:
-            import firmware_engines as F
-            self.params = F.decode(self.kind, b)
         elif self.kind == 13:
             import x100vi_engine as X
             self.params = X.decode(b)
@@ -461,9 +458,6 @@ class Packed:
             import m9_engine as M
             at = lambda i: 0.0 if (param is None or len(param) <= i or param[i] is None or not np.isfinite(param[i])) else float(param[i])
             return M.render(self.params, prophoto, cct, contrast=at(0), saturation=at(1), mono=at(2))
-        if self.kind == 11:
-            import firmware_engines as F
-            return F.render(self.kind, self.params, prophoto, cct)
         if self.kind == 13:
             import x100vi_engine as X
             hi = 0.0 if (param is None or len(param) < 1 or param[0] is None or not np.isfinite(param[0])) else float(param[0])

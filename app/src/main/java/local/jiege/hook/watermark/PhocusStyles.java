@@ -25,8 +25,8 @@ import java.util.regex.Pattern;
 public final class PhocusStyles {
     public static final String STYLE_PREFIX = "personalize_more_phocus_";
 
-    /** Display order of the 12 supported Phocus styles (Style 0 signature-only excluded). */
-    public static final int[] STYLE_ORDER = {8, 9, 14, 13, 15, 12, 6, 7, 1, 2, 3, 4};
+    /** Display order of the 14 supported Phocus styles (Style 0 signature-only excluded). */
+    public static final int[] STYLE_ORDER = {8, 9, 17, 10, 14, 13, 15, 12, 6, 7, 1, 2, 3, 4};
 
     /** Exact XCD lens lookup table from Phocus Mobile ({@code s7.S.f24657a}). */
     public static final Map<String, String> XCD_LENS_MAP;
@@ -155,6 +155,9 @@ public final class PhocusStyles {
         specs.put(9, new StyleSpec(9, "Earth Explorer White",
             16.0f, 16.0f, 16.0f, 118.0f, 16.0f, 16.0f, 16.0f, 106.0f,
             0xFFFFFFFF, false));
+        specs.put(10, new StyleSpec(10, "Christmas",
+            0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+            0xFFFFFFFF, true));
         specs.put(12, new StyleSpec(12, "Black Orange",
             16.0f, 16.0f, 16.0f, 114.0f, 16.0f, 16.0f, 16.0f, 98.0f,
             0xFF1D1D1D, false));
@@ -167,6 +170,9 @@ public final class PhocusStyles {
         specs.put(15, new StyleSpec(15, "Film Frame",
             0.0f, 56.0f, 0.0f, 56.0f, 56.0f, 0.0f, 56.0f, 0.0f,
             0xFFFFFFFF, false));
+        specs.put(17, new StyleSpec(17, "New Year 2027",
+            0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+            0xFFFFFFFF, true));
         STYLE_SPECS = Collections.unmodifiableMap(specs);
 
         VEC_HASSELBLAD_LOGO = new VectorSpec(182.0f, 18.0f, 0xFF000000, PATH_HASSELBLAD_WORDMARK);

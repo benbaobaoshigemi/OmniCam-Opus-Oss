@@ -13,7 +13,7 @@ so a table is baked at several colour temperatures (BAKE_CCT) and the master bak
 The node axis is that of style_adobe.cpp (11-stop P3 scene axis, 18 % grey = 0.18); the exposure of a brand is solved so that its
 standard look puts the grey where the other brands' do ("basic": 18 % grey at display 0.18).
 
-Usage: python bake_adobe_transfer.py [basic|sony|om|sigma|nikon ...] [--work DIR]   (Photoshop is driven over COM)
+Usage: python bake_adobe_transfer.py [basic|sony|om|sigma ...] [--work DIR]   (Photoshop is driven over COM)
 """
 import argparse
 import io
@@ -42,7 +42,6 @@ NORMAL_TOP, AXIS_NORMAL, HEADROOM_STOPS = 2.88, 0.8, 7.0
 KIND = 15
 BAKE_CCT = (2856.0, 3970.0, 6504.0)   # A, the 1/T midpoint of the profile illuminants, D65
 BASELINE_EV = 10.0
-GREY_TARGET = 0.125          # table value of the grey node (scene 0.152) in a brand's standard look
 BASIC_GREY_TARGET = 0.144    # the same node in the basic standard: 18 % grey leaves at display 0.18
 LOOKS_DIR = HERE.parent.parent / "module/payload/master_color/looks"
 ACR = refs.ADOBE_CAMERA_RAW
@@ -63,12 +62,6 @@ SONY_DIR = "Sony ILCE-7M4"
 OM_DIR = "OM Digital Solutions OM-1 Mark II"
 SIGMA_DIR = "SIGMA fp"
 SIGMA_PRESETS = "Sigma/Sigma fp"
-NIKON_DIR = "Nikon Z 8"
-NIKON_PRESETS = "Nikon/Nikon Z 8"
-NIKON_BASIC = {"standard": "Standard", "neutral": "Neutral", "vivid": "Vivid", "portrait": "Portrait",
-               "rich_tone_portrait": "Rich Tone Portrait", "landscape": "Landscape", "flat": "Flat"}
-NIKON_CREATIVE = ("bleach", "blue", "denim", "dramatic", "dream", "melancholic", "morning", "pink", "pop", "pure", "red",
-                  "sepia", "silence", "somber", "sunday", "toy")   # without the grey ones (Binary, Carbon, Charcoal, Graphite)
 BRANDS = {
     "sony": dict(
         make="SONY", model="ILCE-7M4", unique="Sony ILCE-7M4", gain=0.489,
@@ -96,14 +89,6 @@ BRANDS = {
             "powder_blue": preset(SIGMA_PRESETS, "SIGMA fp Camera Powder Blue.xmp"), "fov_blue": preset(SIGMA_PRESETS, "SIGMA fp Camera FOV Classic Blue.xmp"),
             "fov_yellow": preset(SIGMA_PRESETS, "SIGMA fp Camera FOV Classic Yellow.xmp"), "forest_green": preset(SIGMA_PRESETS, "SIGMA fp Camera Forest Green.xmp"),
             "sunset_red": preset(SIGMA_PRESETS, "SIGMA fp Camera Sunset Red.xmp"), "warm_gold": preset(SIGMA_PRESETS, "SIGMA fp Camera Warm Gold.xmp"),
-        },
-    ),
-    "nikon": dict(
-        make="NIKON CORPORATION", model="NIKON Z 8", unique="NIKON Z 8", gain=0.5,
-        standard=PROFILES / "Adobe Standard/NIKON Z 8 Adobe Standard.dcp",
-        looks={
-            **{k: camera_dcp(NIKON_DIR, f"NIKON Z 8 Camera {name}.dcp") for k, name in NIKON_BASIC.items()},
-            **{k: preset(NIKON_PRESETS, f"Nikon Z 8 Camera {k.capitalize()}.xmp") for k in NIKON_CREATIVE},
         },
     ),
 }
@@ -352,11 +337,6 @@ def main():
         brand = BRANDS[name]
         stems = [f"adobe_{name}_{i}" for i in brand["looks"]]
         tables = {stem: [] for stem in stems}
-        if name == "nikon" and not args.gain:      # the exposure is solved once, at D65
-            std = Standard(brand["standard"], BAKE_CCT[-1])
-            a = std.inverse(scene)
-            brand["gain"] = solve_gain(work, lambda gn: (synthetic_dng(a, std, gn, brand["make"], brand["model"], brand["unique"]),
-                                                          sidecar(brand["looks"]["standard"])), brand["gain"], GREY_TARGET)
         for temperature in BAKE_CCT:
             std = Standard(brand["standard"], temperature)
             a = std.inverse(scene)

@@ -1,8 +1,8 @@
-"""Bakes the module's master-mode LUTs (Rec.709 .cube -> device MS-LUT) into the module payload.
+"""Bakes the module's master-mode LUTs (Rec.709 .cube -> device MS-LUT) into module/system/odm/etc/camera/meishe_lut.
 
 Sources are in inputs/master_luts (copied from the user's LUT packs). The conversion is the one
 used for the Fuji Rec.709 set (bake_rec709_to_serenity_mslut: Display P3 + sRGB EOTF lattice,
-32^3 u8, CSS Color 4 gamut mapping, header of LeicaM9.cube.rgb.bin). Output names are the filter
+65^3 u8, CSS Color 4 gamut mapping, header of Serenity.cube.rgb.bin). Output names are the filter
 IDs in app/.../filters/MasterFilterDefaults.java and never change once shipped.
 """
 from __future__ import annotations
@@ -16,8 +16,8 @@ import numpy as np
 PROJECT = Path(__file__).resolve().parent.parent
 
 SOURCE = PROJECT / "inputs/master_luts"
-OUTPUT = PROJECT / "module/payload/meishe_lut"
-HEADER = OUTPUT / "LeicaM9.cube.rgb.bin"
+OUTPUT = PROJECT / "module/system/odm/etc/camera/meishe_lut"
+HEADER = PROJECT / "app/src/main/assets/mslut_header.bin"
 
 ASSETS = [
     ("Fuji_NN.cube", "JG_FUJI_NOSTALGIC_NEG.cube.rgb.bin"),

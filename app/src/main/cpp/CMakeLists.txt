@@ -11,16 +11,20 @@ add_library(jiege_native SHARED
     capture_dump.cpp
     raw_dump.cpp
     ccm_dump.cpp
-    hdrt_dump.cpp
+    hdr_transform_hooks.cpp
+    hdrt_fusion.cpp
     hdr_master.cpp
-    gr_basictone.cpp
+    camera_capture_hooks.cpp
     pop_path_remap.cpp
     natural_mode.cpp
     sunset_off.cpp
     gan_off.cpp
+    capture_inference.cpp
+    capture_jpeg.cpp
     unlock25mp.cpp
     face200m.cpp
     master_color.cpp
+    master_filter_lut.cpp
     master_core.cpp
     master_styles.cpp
     style_hncs.cpp
@@ -35,7 +39,6 @@ add_library(jiege_native SHARED
     fotufilm/positive.cpp
     style_canon.cpp
     style_darktable.cpp
-    style_firmware.cpp
     style_x100vi.cpp
     style_m9.cpp
     style_m240.cpp
@@ -47,14 +50,16 @@ add_library(jiege_native SHARED
     style_basic.cpp
     style_log.cpp
     style_adobe.cpp
+    style_nikon.cpp
     style_stock.cpp
     master_dt.cpp
     master_canon.cpp
     soft_light.cpp
+    master_preview_grade.cpp
     hncs_grain.cpp
     x100vi_grain.cpp
     film_prelmt.cpp
-    film_proproc.cpp
+    capture_proproc.cpp
     master_lut_slots.cpp
     monopan_grain.cpp
     bigalloc_trace.cpp)
@@ -66,8 +71,9 @@ target_compile_options(jiege_native PRIVATE -O2 -fvisibility=hidden)
 target_link_libraries(jiege_native log dl camera2ndk android EGL GLESv3)
 
 # MonoPan50 grain helper: a plain executable that the module starts (service.sh) next to the vendor library it runs,
-# built straight into the module payload.
+# emitted into the staging/build tree; packaging owns publication.
 add_executable(monopan_helper monopan_helper.cpp)
-set_target_properties(monopan_helper PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../../../../module/payload/monopan)
+set(OMNICAM_MODULE_TOOLS_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/module-tools" CACHE PATH "Output for module-side tools")
+set_target_properties(monopan_helper PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${OMNICAM_MODULE_TOOLS_DIRECTORY}")
 target_compile_options(monopan_helper PRIVATE -O2)
 target_link_libraries(monopan_helper log dl)

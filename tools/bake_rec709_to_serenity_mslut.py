@@ -1,7 +1,7 @@
 # Bake a Rec.709 look .cube into a 人文/清冷-style Meishe LUT.
 #
-# Device path (人文 / 清冷): Display P3 primaries + sRGB EOTF, u8 32^3,
-# R-fastest, header cloned from Serenity.cube.rgb.bin.
+# Device path (人文 / 清冷): Display P3 primaries + sRGB EOTF, u8 65^3,
+# B-fastest, header cloned from Serenity.cube.rgb.bin.
 # Rec.709 look LUT is applied in Rec.709 encoding; this script wraps:
 #   P3_sRGB <-> Rec.709_<lut-eotf>  around the look cube, then writes MS-LUT.
 #
@@ -19,14 +19,10 @@
 #   python bake_rec709_to_serenity_mslut.py --selftest
 import argparse
 import pathlib
-import sys
 import numpy as np
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import refs  # noqa: E402
-
-N = 32
-HDR_SIZE = 176
+N = 65
+HDR_SIZE = 48 + 4 * N
 PAYLOAD = N * N * N * 3
 TOTAL = HDR_SIZE + PAYLOAD
 
@@ -74,7 +70,7 @@ CSS4_JND = 0.02
 CSS4_EPS = 1e-4
 INGAMUT_SLACK = 1e-6
 
-DEFAULT_HEADER = refs.ROOT / "固件解包/unpacked/fs/odm/etc/camera/meishe_lut/Serenity.cube.rgb.bin"
+DEFAULT_HEADER = pathlib.Path(__file__).resolve().parents[1] / "app/src/main/assets/mslut_header.bin"
 
 
 def srgb_eotf_inv(u):
@@ -305,7 +301,7 @@ def p3_lattice():
     axis = np.linspace(0.0, 1.0, N)
     rr, gg, bb = np.meshgrid(axis, axis, axis, indexing="ij")
     p3_enc = np.stack([rr, gg, bb], axis=-1)
-    return np.transpose(p3_enc, (2, 1, 0, 3)).reshape(-1, 3)
+    return p3_enc.reshape(-1, 3)
 
 
 def bake(table, domain_min, domain_max, lut_eotf, gamut):
@@ -325,8 +321,8 @@ def load_header(path):
     data = pathlib.Path(path).read_bytes()
     if data[:8] != b".MS-LUT ":
         raise SystemExit("%s: not .MS-LUT" % path)
-    if len(data) != TOTAL:
-        raise SystemExit("%s: expected 98480 bytes, got %d" % (path, len(data)))
+    if len(data) not in (HDR_SIZE, TOTAL):
+        raise SystemExit("%s: expected a 65^3 header or LUT, got %d" % (path, len(data)))
     return data[:HDR_SIZE]
 
 
@@ -346,7 +342,7 @@ def selftest():
     p3_lin = srgb_eotf_inv(p3_enc)
     rec_raw = p3_lin @ M_P3_TO_709.T
     oog = ~_in_unit_cube(rec_raw, slack=1e-9)
-    print("P3 32^3 lattice: %d points, %d outside Rec.709 (%.1f%%)"
+    print("P3 65^3 lattice: %d points, %d outside Rec.709 (%.1f%%)"
           % (p3_enc.shape[0], int(oog.sum()), 100.0 * oog.mean()))
 
     # Rec.709 red, expressed in encoded Display P3 — must round-trip.
@@ -357,7 +353,7 @@ def selftest():
         payload = bake(table, dmin, dmax, "srgb", gamut).reshape(-1, 3)
         black = payload[0]
         white = payload[-1]
-        # lattice origin/end are (0,0,0) and (1,1,1) in R-fastest
+        # lattice origin/end are (0,0,0) and (1,1,1) in B-fastest
         p3_red_in = np.array([1.0, 0.0, 0.0])
         rec_lin = p3_lin_to_709_lin(srgb_eotf_inv(p3_red_in[None, :]), gamut)[0]
         back = rec709_lin_to_p3_lin(rec_lin[None, :], gamut)[0]

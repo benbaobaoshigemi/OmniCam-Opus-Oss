@@ -1,6 +1,6 @@
 --- a/module/payload/face200m/unlock25mp/oplus_camera_preview_decision_config.json
 +++ b/module/payload/face200m/unlock25mp/oplus_camera_preview_decision_config.json
-@@ -3253,10 +3253,6 @@
+@@ -3235,10 +3235,6 @@
                  "eq": [
                    "isHighPixel200MScene",
                    true
@@ -11,7 +11,7 @@
                  ]
                },
                "eq": [
-@@ -3312,10 +3308,6 @@
+@@ -3294,10 +3290,6 @@
                  ],
                  "eq1": [
                    "isHighPixel200MScene",

@@ -1,6 +1,15 @@
 package local.jiege.hook.filters;
 
+import android.app.Activity;
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+import java.lang.ref.WeakReference;
+import java.util.Map;
+import local.jiege.catalog.MasterLookCatalog;
+import local.jiege.hook.common.Settings;
+import local.jiege.hook.mastercolor.MasterColor;
+import local.jiege.hook.masterfilter.MasterLookPager;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
@@ -96,9 +105,10 @@ public final class FilterGroupInjector {
             Log.e(TAG, "app filter group hook failed", error);
         }
         hookStyleSwitchCount();
+        Log.guard(TAG, "master filter index", FilterGroupInjector::hookMasterIndex);
         hookStrip();
         hookPresetMatch(classLoader);
-        hookReload();
+        hookReload(classLoader);
     }
 
     /**
@@ -121,14 +131,119 @@ public final class FilterGroupInjector {
         } catch (Throwable t) { XposedBridge.log(TAG + ": style switch count hook failed " + t); }
     }
 
-    /**
-     * When the camera's main screen comes back after the master filter configuration changed,
-     * the camera restarts once to apply it (groups are built once per process). Only for the
-     * camera opened as itself (launcher intent), never for another app's capture request.
-     */
-    private static void hookReload() {
+    /** Install the desired filter catalogue into both host groups; undo list mutations on failure. */
+    @SuppressWarnings("unchecked")
+    private static void replaceEngine(ClassLoader loader, android.app.Activity activity,
+            local.jiege.catalog.MasterLookCatalog candidate, FilterCore.ProposedCatalog proposed) {
+        FilterCore catalog = proposed.byScope().get(FilterScope.MASTER);
+        Object[] groups = new Object[2];
+        String[] owners = {SDK, APP};
+        java.util.IdentityHashMap<List<Object>, List<Object>> previous = new java.util.IdentityHashMap<>();
+        for (int i = 0; i < owners.length; ++i) {
+            Object group = XposedHelpers.getStaticObjectField(XposedHelpers.findClass(owners[i], loader), "sProFilterGroup");
+            if (group == null) throw new IllegalStateException("Filter group not initialized: " + owners[i]);
+            groups[i] = group;
+            for (String name : new String[]{"mBackTypeList", "mBackNameIdList", "mFrontTypeList", "mFrontNameIdList"}) {
+                List<Object> list = (List<Object>) XposedHelpers.getObjectField(group, name);
+                previous.computeIfAbsent(list, java.util.ArrayList::new);
+            }
+        }
+        List<String> previousHidden = masterHidden;
         try {
-            XposedHelpers.findAndHookMethod(android.app.Activity.class, "onResume", new XC_MethodHook() {
+            for (int i = 0; i < groups.length; ++i) {
+                Object group = groups[i];
+                for (String side : new String[]{"mBack", "mFront"}) {
+                    List<String> types = (List<String>) XposedHelpers.getObjectField(group, side + "TypeList");
+                    List<?> names = (List<?>) XposedHelpers.getObjectField(group, side + "NameIdList");
+                    for (int j = types.size() - 1; j >= 0; --j) {
+                        if (!types.get(j).startsWith("mc_")) continue;
+                        types.remove(j);
+                        names.remove(j);
+                    }
+                }
+                Context context = APP.equals(owners[i]) ? activity : null;
+                if (candidate != null) inject(group, false, candidate.getFilters(), context);
+                layOut(group, catalog);
+            }
+            CaptureIds.apply(loader, proposed.byScope().values());
+            MasterFilterSync.installCatalog(candidate, proposed);
+        } catch (RuntimeException | Error failure) {
+            masterHidden = previousHidden;
+            previous.forEach((list, snapshot) -> {
+                try {
+                    if (!list.equals(snapshot)) {
+                        list.clear();
+                        list.addAll(snapshot);
+                    }
+                } catch (RuntimeException restoreFailure) {
+                    failure.addSuppressed(restoreFailure);
+                }
+            });
+            throw failure;
+        }
+    }
+
+    private static volatile WeakReference<Activity> camera = new WeakReference<>(null);
+
+    /** Only host list edits need the UI thread. A late settings write is observed on a preview frame. */
+    private static void refreshEngine(Activity activity, ClassLoader loader) throws Throwable {
+        if (MasterFilterSync.applySelection(false)) return;
+        MasterFilterSync.Catalog current = MasterFilterSync.catalog();
+        if (current == null) return;
+        Map<String, ?> snapshot = Settings.snapshot();
+        if (!current.matches(snapshot)) {
+            MasterLookCatalog next = Settings.nativeFilters(snapshot);
+            FilterCore.ProposedCatalog proposed = FilterCore.prepareEngineCatalog(
+                    next == null ? java.util.Collections.emptyList() : next.getFilters());
+            replaceEngine(loader, activity, next, proposed);
+            current = MasterFilterSync.catalog();
+        }
+        if (!current.bound()) {
+            List<String> types = masterTypes(loader);
+            if (types == null || !MasterLookPager.refreshEngine(activity, types)) return;
+            MasterFilterSync.bindCatalog(current, types);
+            reportStock(proGroup(loader), FilterCore.get(FilterScope.MASTER), activity);
+        }
+    }
+
+    private static void hookReload(ClassLoader loader) {
+        try {
+            Handler main = new Handler(Looper.getMainLooper());
+            Runnable refresh = () -> {
+                Activity activity = camera.get();
+                if (activity == null) return;
+                try {
+                    refreshEngine(activity, loader);
+                } catch (Throwable error) {
+                    Log.e(TAG, "engine refresh", error);
+                }
+            };
+            XposedBridge.hookAllConstructors(android.hardware.camera2.TotalCaptureResult.class, new XC_MethodHook() {
+                private long checkedAt;
+
+                private synchronized boolean checkSettings() {
+                    long now = android.os.SystemClock.uptimeMillis();
+                    if (now - checkedAt < 100) return false;
+                    checkedAt = now;
+                    return true;
+                }
+
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.hasThrowable() || !MasterColor.inMaster()) return;
+                    if (checkSettings() && !MasterFilterSync.applySelection(false)
+                            && camera.get() != null && !main.hasCallbacks(refresh)) main.post(refresh);
+                    MasterColor.previewFrame(param.thisObject);
+                }
+            });
+            XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    Activity activity = (Activity) param.thisObject;
+                    if (!CAMERA_ACTIVITY.equals(activity.getClass().getName())) return;
+                    camera = new WeakReference<>(activity);
+                    main.removeCallbacks(refresh);
+                    refresh.run();
+                }
+
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     android.app.Activity activity = (android.app.Activity) param.thisObject;
                     if (!CAMERA_ACTIVITY.equals(activity.getClass().getName())) return;
@@ -147,6 +262,23 @@ public final class FilterGroupInjector {
         } catch (Throwable error) {
             Log.e(TAG, "reload hook failed", error);
         }
+    }
+
+    // Both preview and capture resolve the filter through this list. Its positions
+    // are independent of the preset list, which can include reordered custom presets.
+    private static void hookMasterIndex() {
+        Symbols symbols = Symbols.get();
+        XposedBridge.hookMethod(symbols.method("FilterBeans.currentIndex"), new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                if (!FilterScope.MASTER_MODE.equals(param.args[1])) return;
+                MasterLookCatalog pages = MasterFilterSync.engine();
+                if (pages == null) return;
+                List<?> types = (List<?>) symbols.call("FilterBeans.typeList", param.thisObject, param.args);
+                if (types == null) return;
+                int index = types.indexOf(Settings.selectedFilter(pages));
+                if (index >= 0) param.setResult(index);
+            }
+        });
     }
 
     /**
@@ -209,6 +341,7 @@ public final class FilterGroupInjector {
     /** context == null: the SDK manager. cameraLoader: the camera's class loader (the SDK has its own). */
     private static void injectAll(Class<?> manager, Context context, ClassLoader cameraLoader) {
         MasterFilterSync.load(context);
+        MasterFilterSync.Catalog current = MasterFilterSync.catalog();
         // The configuration may add imported filters: they need capture IDs before they can be picked.
         CaptureIds.apply(cameraLoader);
         for (FilterScope scope : FilterScope.values()) {
@@ -220,7 +353,13 @@ public final class FilterGroupInjector {
                     if (group == null) continue;
                     int added = inject(group, NIGHT_GROUP.equals(groupName), forGroup(scope, groupName, entries), context);
                     String layout = scope == FilterScope.MASTER ? layOut(group, catalog) : "";
-                    if (scope == FilterScope.MASTER && context != null) reportStock(group, catalog, context);
+                    if (scope == FilterScope.MASTER && context != null) {
+                        if (current != null && !current.bound()) {
+                            List<String> types = masterTypes(cameraLoader);
+                            if (types != null) MasterFilterSync.bindCatalog(current, types);
+                        }
+                        reportStock(group, catalog, context);
+                    }
                     Log.i(TAG, (context == null ? "SDK " : "app ") + scope + " " + groupName + " +" + added + layout);
                 } catch (Throwable error) {
                     Log.e(TAG, scope + " " + groupName + " injection failed", error);

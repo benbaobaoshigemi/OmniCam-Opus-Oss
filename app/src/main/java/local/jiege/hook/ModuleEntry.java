@@ -1,18 +1,20 @@
 package local.jiege.hook;
 
+import local.jiege.hook.modestate.CameraMode;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 import local.jiege.hook.common.CameraLogMirror;
 import local.jiege.hook.common.Log;
+import local.jiege.hook.common.Lut3dInvalidate;
 import local.jiege.hook.common.Symbols;
-import local.jiege.hook.aicomposition.AiComposition;
 import local.jiege.hook.capture.CaptureDumps;
 import local.jiege.hook.filterpanel.LegacyFilterPanel;
 import local.jiege.hook.filters.FilterGroupInjector;
 import local.jiege.hook.filters.FilterCards;
 import local.jiege.hook.filters.FilterLabels;
 import local.jiege.hook.gr.GrPort;
+import local.jiege.hook.ratio.MasterRatio32;
 import local.jiege.hook.gallery.AddressNavigation;
 import local.jiege.hook.gallery.BatchWatermark;
 import local.jiege.hook.gallery.GalleryLogoCandidates;
@@ -83,7 +85,6 @@ import local.jiege.hook.x10.X10FilterPort;
  *   modestate     flash and live photo state per mode
  *   video         normal filters at 4K / 60fps in normal video; OpenGate offers 24/30fps and no 10x lens
  *   launch        quick launch key opens a chosen mode
- *   aicomposition AI 灵感构图 from the system AI unit's cloud ability, gyroscope tracking
  *   quickruler    quick EV ruler above the filter entry button in the master and Ricoh viewfinder
  *   natural       natural photo mode: AI detail enhancement and LCE off, extra softening (tuning json, tone transfer)
  */
@@ -105,9 +106,11 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
         } else if (GALLERY.equals(param.packageName)) {
             Symbols.install("gallery", classLoader, param.appInfo.sourceDir, param.appInfo.dataDir);
             AddressNavigation.installGallery(classLoader);
+            local.jiege.hook.gallery.MasterPhotoTag.install(classLoader);
             VideoOliveDuration.installGallery();
-            if (!UnmountedGuard.filesMounted()) {
-                UnmountedGuard.installGallery();
+            if (!UnmountedGuard.checkGallery(param.appInfo.dataDir)) {
+                // Size sorting only changes the host's local gallery query; it needs no /odm resources.
+                GallerySortSize.installGallery(classLoader);
                 return;
             }
             System.loadLibrary("jiege_native");
@@ -124,9 +127,11 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
         } else if (CAMERA.equals(param.packageName)) {
             // Without the module's /odm files the native hooks would feed the stock libraries the
             // ported POP settings and LUTs, so the guard decides first.
-            if (!UnmountedGuard.filesMounted()) {
+            if (!UnmountedGuard.checkCamera(param.appInfo.dataDir)) {
                 Symbols.install("camera", classLoader, param.appInfo.sourceDir, param.appInfo.dataDir);
-                UnmountedGuard.installCamera(classLoader);
+                UnmountedGuard.installCameraFallback(classLoader);
+                // Additive camera statistics use stock capture callbacks, not the mounted image pipeline.
+                local.jiege.hook.shutter.ShutterCount.installCamera();
                 return;
             }
             // LSPosed calls native_init when this library is loaded; it must be registered before
@@ -149,11 +154,17 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             HighPixelEffects.installCamera(classLoader);
             TiltShiftCapture.installCamera(classLoader);
             SeamlessBlurGuard.installCamera(classLoader);
+            CameraMode.installCamera(classLoader);
             KeyLaunchMode.installCamera(classLoader);
             Log.guard("CameraLog", "camera log mirror", () -> CameraLogMirror.install(classLoader));
             MasterFilterCompletion.installCamera(classLoader);
             LegacyFilterPanel.installCamera(classLoader);
+            Lut3dInvalidate.install();
             GrPort.installCamera(classLoader);
+            Log.guard("MasterRatio32", "master 3:2 ratio", () -> MasterRatio32.installCamera(classLoader));
+            if (CAMERA.equals(param.processName)) {
+                local.jiege.hook.ratio.PreviewTransport32.install(classLoader);
+            }
             WatermarkHooks.installCamera(classLoader);
             MasterColor.installCamera(classLoader);
             ShutterSound.installCamera(classLoader);
@@ -176,7 +187,6 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             MasterLutSlots.installCamera(classLoader);
             ModuleEffects.installCamera(classLoader);
             MasterContrast.installCamera(classLoader);
-            AiComposition.installCamera(classLoader);
             QuickRuler.installCamera(classLoader);
         }
     }

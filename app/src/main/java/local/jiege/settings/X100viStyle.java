@@ -51,7 +51,7 @@ public final class X100viStyle extends MasterStyle {
     private static final Param[] MONO_PARAMS = {PARAMS[0], PARAMS[1], PARAMS[2], PARAMS[3], PARAMS[7]};
 
     X100viStyle() {
-        super(11, "X100VI", "富士 X100VI 原厂胶片模拟色彩引擎");
+        super(MasterStyles.STYLE_X100VI, "X100VI", "富士 X100VI 原厂胶片模拟色彩引擎");
     }
 
     @Override public Choice[] choices() {

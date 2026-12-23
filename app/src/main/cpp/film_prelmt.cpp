@@ -1,4 +1,4 @@
-// Film grain laid before the LMT, in the capture's ProProc pass (film_proproc.cpp): the film's clump field and its gain from the
+// Film grain laid before the LMT, in the capture's ProProc pass (capture_proproc.cpp): the film's clump field and its gain from the
 // developed density back onto the LMT's input code.
 //
 // The master LMT is the whole film at once: input code -> scene light -> layer exposures -> developed densities -> print -> display.
@@ -8,7 +8,7 @@
 // pixel's grain n (a unit clump field scaled to the film's published RMS granularity) then moves its code by M n, and the LMT
 // prints it as density grain.
 #include "film_prelmt.h"
-#include "film_proproc.h"
+#include "capture_proproc.h"
 
 #include <android/log.h>
 

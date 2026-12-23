@@ -30,9 +30,10 @@ public final class ModuleSettings {
     public static final int SHUTTER_SOUND_XPAN = 2;
     public static final int SHUTTER_SOUND_GR = 3;
 
-    /** Flash and live photo state kept per mode instead of shared by all photo modes. */
+    /** Flash, live photo and photo ratio kept per mode instead of shared by all photo modes. */
     public static final String FLASH_PER_MODE = "flash_per_mode";
     public static final String LIVE_PHOTO_PER_MODE = "live_photo_per_mode";
+    public static final String RATIO_PER_MODE = "ratio_per_mode";
 
     /** Master mode: restore effects that the normal-mode version of a filter has. */
     public static final String MASTER_EFFECT_NEON = "master_effect_neon";
@@ -45,6 +46,9 @@ public final class ModuleSettings {
      * parameters are integer settings it declares itself (MasterStyle), with their defaults.
      */
     public static final String MASTER_LOOK = "master_look";
+    public static final String MASTER_CAPTURE_ACCELERATION = "master_capture_acceleration";
+    public static final String MASTER_IMAGE_QUALITY = "master_image_quality";
+    public static final String MASTER_IMMERSIVE = "master_immersive";
     /** Master colour mode (MasterStyles.MODE_*): 0 replace the stock LMT, 1 blend with it. */
     public static final String MASTER_LOOK_MODE = "master_look_mode";
     /** Blend mode: how much of the chosen look replaces the stock tone / colour, percent (100 = all of it). */
@@ -179,9 +183,6 @@ public final class ModuleSettings {
     public static final String XPAN_CLEAN_LARGE_MASK = "xpan_clean_large_mask";
     public static final String XPAN_CLEAN_ANIMATION = "xpan_clean_animation";
 
-    /** Experimental: AI 灵感构图 suggestions from the system AI unit's cloud ability, gyroscope tracking (applies when the camera opens). */
-    public static final String AI_COMPOSITION_CLOUD = "ai_composition_cloud";
-
     /** Watermark: the XPAN watermark applies only in XPAN mode (saved aside and cleared in other modes). */
     public static final String XPAN_WATERMARK_ISOLATION = "xpan_watermark_isolation";
     /** Leica watermark: replace Leica circle/wordmark badges with Hasselblad H / HASSELBLAD vectors. */
@@ -225,7 +226,8 @@ public final class ModuleSettings {
      * file per frame.
      */
     public static boolean appliesLive(String key) {
-        return MASTER_LOOK.equals(key) || MASTER_LOOK_MODE.equals(key) || MASTER_BLEND_TONE.equals(key) || MASTER_BLEND_COLOUR.equals(key)
+        return MASTER_CAPTURE_ACCELERATION.equals(key) || MASTER_IMAGE_QUALITY.equals(key)
+            || MASTER_LOOK.equals(key) || MASTER_LOOK_MODE.equals(key) || MASTER_BLEND_TONE.equals(key) || MASTER_BLEND_COLOUR.equals(key)
             || isVignetteKey(key)
             || MasterAlign.isExposureKey(key)
             || MasterStyles.defaultOf(key) != null;
@@ -237,6 +239,7 @@ public final class ModuleSettings {
         if (FILTER_PANEL_TRIGGER.equals(key)) return FILTER_PANEL_SWIPE_UP;
         if (NATURAL_SOFTEN.equals(key)) return 0;
         if (MASTER_LOOK.equals(key)) return MasterStyles.DEFAULT.index;
+        if (MASTER_IMAGE_QUALITY.equals(key)) return 1;
         if (MASTER_LOOK_MODE.equals(key)) return MasterStyles.MODE_REPLACE;
         if (MASTER_BLEND_TONE.equals(key) || MASTER_BLEND_COLOUR.equals(key)) return 100;
         if (MASTER_VIGNETTE_STRENGTH.equals(key) || MASTER_VIGNETTE_SHAPE.equals(key)) return 1;
@@ -275,7 +278,6 @@ public final class ModuleSettings {
             case XPAN_CLEAN_SMALL_MASK:
             case XPAN_CLEAN_LARGE_MASK:
             case XPAN_CLEAN_ANIMATION:
-            case AI_COMPOSITION_CLOUD:
             case HIGH_PIXEL_200M_NO_FACE:
             case LEICA_WATERMARK_HASSELBLAD_BADGE:
                 return false;
@@ -287,9 +289,12 @@ public final class ModuleSettings {
             case SHUTTER_KEEP_MEDIA:
             case MASTER_EFFECT_NEON:
             case MASTER_EFFECT_PORTRA:
+            case MASTER_CAPTURE_ACCELERATION:
+            case MASTER_IMMERSIVE:
             case MASTER_PRO_LABEL:
             case FLASH_PER_MODE:
             case LIVE_PHOTO_PER_MODE:
+            case RATIO_PER_MODE:
             case NATURAL_NO_AI_DETAIL:
             case NATURAL_NO_LCE:
             case NATURAL_NO_SUNSET:

@@ -26,7 +26,7 @@ def validate():
     styles = PROJECT / "app/src/main/java/local/jiege/settings"
     source = "\n".join((styles / f).read_text(encoding="utf-8") for f in (
         "HncsStyle.java", "FilmStyle.java", "LumixStyle.java", "CanonStyle.java", "BasicStyle.java", "X100viStyle.java",
-        "AdobeSigmaStyle.java", "AdobeOmStyle.java", "AdobeSonyStyle.java", "AdobeNikonStyle.java", "LeicaM240Style.java", "LeicaM10rStyle.java",
+        "AdobeSigmaStyle.java", "AdobeOmStyle.java", "AdobeSonyStyle.java", "LeicaM240Style.java", "LeicaM10rStyle.java",
     ))
     assert array(source, "FILM_IDS") == [f["id"] for f in catalog["films"]]
     assert array(source, "FILM_LABELS") == [f["label"] for f in catalog["films"]]
@@ -34,13 +34,10 @@ def validate():
     for prefix, group in [
         ("lumix_", "LUMIX_IDS"), ("canon_", "CANON_IDS"), ("x100vi_", "X100VI_IDS"),
         ("adobe_sigma_", "ADOBE_SIGMA_IDS"),
-        ("adobe_om_", "ADOBE_OM_IDS"), ("leica_m240_", "LEICA_M240_IDS"), ("leica_m10r_", "LEICA_M10R_IDS"), ("adobe_sony_", "ADOBE_SONY_IDS"), ("adobe_nikon_", "ADOBE_NIKON_IDS"),
+        ("adobe_om_", "ADOBE_OM_IDS"), ("leica_m240_", "LEICA_M240_IDS"), ("leica_m10r_", "LEICA_M10R_IDS"), ("adobe_sony_", "ADOBE_SONY_IDS"),
     ]:
         names += [prefix + v for v in array(source, group)]
     names += ["basic_" + v for v in array(source, "BASIC_IDS")]
-    # These seven assets remain in the module payload; Fuji is no longer a UI family.
-    legacy_fuji = ["provia", "velvia", "astia", "classic_chrome", "classic_negative", "nostalgic_neg", "reala_ace"]
-    names += ["fuji_" + name for name in legacy_fuji]
     for name in names:
         if name == "hncs": continue
         if name == "x8u":

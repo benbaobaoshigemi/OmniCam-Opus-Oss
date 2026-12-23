@@ -1,4 +1,4 @@
-"""Builds module/payload/audio_policy_volumes.xml (bind-mounted over /odm/etc/audio/).
+"""Builds module/system/odm/etc/audio/audio_policy_volumes.xml.
 
 Change against stock PMA110: STREAM_SYSTEM_ENFORCED (the forced shutter sound stream that
 ShutterSound plays on in silent/vibrate mode) uses the system volume curve on the speaker, as the
@@ -15,7 +15,7 @@ import refs  # noqa: E402
 
 PROJECT = Path(__file__).resolve().parent.parent
 STOCK = refs.STOCK_ODM / "odm/etc/audio/audio_policy_volumes.xml"
-OUTPUT = PROJECT / "module/payload/audio_policy_volumes.xml"
+OUTPUT = PROJECT / "module/system/odm/etc/audio/audio_policy_volumes.xml"
 
 CN_SPEAKER = """    <volume stream="AUDIO_STREAM_ENFORCED_AUDIBLE" deviceCategory="DEVICE_CATEGORY_SPEAKER">
         <point>1,-3500</point>

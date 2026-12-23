@@ -18,6 +18,7 @@ public final class FilterCore {
     private static final Map<FilterScope, FilterCore> catalogs = new EnumMap<>(FilterScope.class);
     private static MasterConfig config = MasterConfig.empty();
     private static boolean mirrorMaster;
+    private static List<FilterEntry> engineEntries = Collections.emptyList();
 
     public final FilterScope scope;
     private final List<FilterEntry> entries;
@@ -33,14 +34,33 @@ public final class FilterCore {
 
     public static synchronized FilterCore get(FilterScope scope) {
         if (catalogs.isEmpty()) {
-            List<FilterEntry> master = MasterFilterDefaults.entries(config);
-            List<FilterEntry> normal = NormalFilterDefaults.entries();
-            if (mirrorMaster) normal.addAll(NormalMasterMirror.mirrored(master, normal, config.layout()));
-            catalogs.put(FilterScope.NORMAL, new FilterCore(FilterScope.NORMAL, normal));
-            catalogs.put(FilterScope.MASTER, new FilterCore(FilterScope.MASTER, master));
-            checkShared();
+            catalogs.putAll(buildCatalogs(engineEntries));
         }
         return catalogs.get(scope);
+    }
+
+    record ProposedCatalog(List<FilterEntry> filters, Map<FilterScope, FilterCore> byScope) {}
+
+    private static Map<FilterScope, FilterCore> buildCatalogs(List<FilterEntry> filters) {
+        List<FilterEntry> masterEntries = MasterFilterDefaults.entries(config);
+        List<FilterEntry> normalEntries = NormalFilterDefaults.entries();
+        if (mirrorMaster) normalEntries.addAll(NormalMasterMirror.mirrored(masterEntries, normalEntries, config.layout()));
+        masterEntries.addAll(filters);
+        FilterCore normal = new FilterCore(FilterScope.NORMAL, normalEntries);
+        FilterCore master = new FilterCore(FilterScope.MASTER, masterEntries);
+        checkShared(normal, master);
+        return Map.of(FilterScope.NORMAL, normal, FilterScope.MASTER, master);
+    }
+
+    static synchronized ProposedCatalog prepareEngineCatalog(List<FilterEntry> filters) {
+        List<FilterEntry> copied = List.copyOf(filters);
+        return new ProposedCatalog(copied, buildCatalogs(copied));
+    }
+
+    static synchronized void publishEngineCatalog(ProposedCatalog adoptedByHost) {
+        engineEntries = adoptedByHost.filters();
+        catalogs.clear();
+        catalogs.putAll(adoptedByHost.byScope());
     }
 
     /** Sets the user's configuration (imported filters) and rebuilds the catalogs on next use. */
@@ -53,6 +73,11 @@ public final class FilterCore {
      * master list shows (NormalMasterMirror).
      */
     public static synchronized void configure(MasterConfig userConfig, boolean mirrorMaster) {
+        configure(userConfig, mirrorMaster, Collections.emptyList());
+    }
+
+    public static synchronized void configure(MasterConfig userConfig, boolean mirrorMaster, List<FilterEntry> filters) {
+        engineEntries = filters;
         config = userConfig == null ? MasterConfig.empty() : userConfig;
         FilterCore.mirrorMaster = mirrorMaster;
         catalogs.clear();
@@ -97,9 +122,8 @@ public final class FilterCore {
      * Some camera state is keyed by filter type alone, not by scope: the capture ID map, and the
      * filter list names (the list beans carry no mode). A type in both scopes must agree there.
      */
-    private static void checkShared() {
-        FilterCore master = catalogs.get(FilterScope.MASTER);
-        for (FilterEntry normal : catalogs.get(FilterScope.NORMAL).entries) {
+    private static void checkShared(FilterCore normalCatalog, FilterCore master) {
+        for (FilterEntry normal : normalCatalog.entries) {
             FilterEntry other = master.find(normal.id);
             if (other == null) continue;
             if (!equal(normal.captureIdFrom, other.captureIdFrom) || !equal(normal.title, other.title)

@@ -50,8 +50,10 @@ public final class LeicaWatermark {
     private static final Map<Object, HoldState> CAMERA_STATES =
             Collections.synchronizedMap(new WeakHashMap<>());
     private static final ThreadLocal<AssemblyCtx> CAMERA_ASSEMBLY_CTX = new ThreadLocal<>();
+    // Stock watermark bitmap scaler (area filter); stock downscale scales the hold's layers with it.
+    private static volatile java.lang.reflect.Method stockScaler;
     private static final ThreadLocal<Map<?, ?>> CAMERA_DEFER_MAP = new ThreadLocal<>();
-    private static final ThreadLocal<List<HoldState>> CAMERA_CAPTURE_STATES = new ThreadLocal<>();
+
 
     private static final CustomWatermarkSupport.HoldFields HOLD_FIELDS =
             CustomWatermarkSupport.SHARED_HOLD_FIELDS;
@@ -216,7 +218,7 @@ public final class LeicaWatermark {
                 LeicaStyles.StylePreset preset = LeicaStyles.resolveOptions(LeicaStyles.getPreset(id), styleJson);
                 LeicaStyles.BgChoice bg = LeicaStyles.resolveBackgroundChoice(preset, styleJson);
                 boolean hasselBadge = useHasselbladBadge();
-                LeicaStyles.PhotoMeta meta = withCustomText(extractGalleryMeta(info), styleJson);
+                LeicaStyles.PhotoMeta meta = withCameraAperture(withCustomText(extractGalleryMeta(info), styleJson), styleJson);
                 Log.i(TAG, "gallery addWatermark id=" + id + " layout=" + preset.defaultLayout
                         + " scale=" + preset.fontScale + " E=" + preset.exifSwitch
                         + " T=" + preset.timeSwitch + " loc=" + preset.locationOption
@@ -305,6 +307,31 @@ public final class LeicaWatermark {
         return new LeicaStyles.PhotoMeta(
                 m.marketName, m.focalLengthMm, m.aperture, m.shutterSpeed, m.iso,
                 m.takenAtMs, m.latitude, m.longitude, m.address, m.cvLens, m.filterName, custom);
+    }
+
+    /** The f-number the camera wrote into the exif line's element record (elementExtRecord); the gallery's own value is the photo's EXIF FNumber, cut to one decimal. */
+    private static LeicaStyles.PhotoMeta withCameraAperture(LeicaStyles.PhotoMeta m, JSONObject json) {
+        org.json.JSONArray bitmaps = json != null ? json.optJSONArray("bitmaps") : null;
+        if (m == null || bitmaps == null) return m;
+        for (int i = 0; i < bitmaps.length(); i++) {
+            JSONObject bitmap = bitmaps.optJSONObject(i);
+            org.json.JSONArray elements = bitmap != null ? bitmap.optJSONArray("elements") : null;
+            for (int k = 0; elements != null && k < elements.length(); k++) {
+                JSONObject content = elements.optJSONObject(k) != null ? elements.optJSONObject(k).optJSONObject("content") : null;
+                if (content == null || content.optInt("textSource", -1) != 1) continue;
+                double precise;
+                try {
+                    precise = Double.parseDouble(content.optString("content", "").trim());
+                } catch (NumberFormatException notNumber) {
+                    continue;
+                }
+                if (!(precise > 0)) continue;
+                return new LeicaStyles.PhotoMeta(
+                        m.marketName, m.focalLengthMm, precise, m.shutterSpeed, m.iso,
+                        m.takenAtMs, m.latitude, m.longitude, m.address, m.cvLens, m.filterName, m.customText);
+            }
+        }
+        return m;
     }
 
     private static String styleIdFromGalleryInfo(Object info) {
@@ -460,12 +487,14 @@ public final class LeicaWatermark {
 
                 Object hold = buildCameraHold(
                         symbols, preset, m, yuv, meta, assetDir, bg, hasselBadge, isVisual);
+                writeStockExtInfo(symbols, hold, id, json, meta);
                 param.setResult(hold);
             }
         });
     }
 
     private static void hookCameraDownscalers(Symbols symbols) {
+        stockScaler = symbols.method("WatermarkScaler.scaleArea");
         XposedBridge.hookMethod(symbols.method("WatermarkAppHelper.downscale"),
                 new DownscaleHook(symbols, 2));
         XposedBridge.hookMethod(symbols.method("WatermarkHd.scaleHold"),
@@ -529,6 +558,9 @@ public final class LeicaWatermark {
                     origState.bgChoice,
                     origState.hasselbladBadge,
                     origState.isPreview);
+            // Stock downscale scales the same layer bitmaps; it never lays the watermark out again. An overlay
+            // canvas is the photo itself, so the scaled layer lines up with the scaled photo exactly.
+            if (origState.preset.isOverlay) CAMERA_STATES.get(scaledHold).layerSource = origState;
             param.setResult(scaledHold);
         }
     }
@@ -675,6 +707,10 @@ public final class LeicaWatermark {
                 Map<?, ?> map = param.args[1] instanceof Map ? (Map<?, ?>) param.args[1] : null;
                 if (map == null || map.get("gain_map") == null) return;
 
+                // Overlay: stock processWatermarkForGainMap scales the hold through downscale (DownscaleHook
+                // hands it the same layers area-scaled) and assembles them onto the gain map.
+                if (state.preset.isOverlay) return;
+
                 try {
                     LeicaEngine.Metrics m = state.syncFromHold(symbols, hold);
                     CustomWatermarkSupport.GainmapOutput out = CustomWatermarkSupport.renderCameraGainmapBuffer(
@@ -691,20 +727,34 @@ public final class LeicaWatermark {
                     state.recycleCached();
                 }
             }
+
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                Object hold = param.args[0];
+                HoldState state = hold != null ? CAMERA_STATES.get(hold) : null;
+                if (state != null && state.preset.isOverlay) state.recycleCached();
+            }
         });
 
         XposedBridge.hookMethod(symbols.method("WatermarkDefer.generate"), new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
                 Map<?, ?> map = param.args[2] instanceof Map ? (Map<?, ?>) param.args[2] : null;
+                Map<?, ?> previous = CAMERA_DEFER_MAP.get();
+                if (previous != null) param.setObjectExtra("jiege.leica.previousDeferMap", previous);
                 CAMERA_DEFER_MAP.set(map);
-                beginCaptureScope();
+                WatermarkCaptureScope.enter();
             }
 
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
-                CAMERA_DEFER_MAP.remove();
-                endCaptureScope();
+                try {
+                    Object previous = param.getObjectExtra("jiege.leica.previousDeferMap");
+                    if (previous instanceof Map<?, ?> map) CAMERA_DEFER_MAP.set(map);
+                    else CAMERA_DEFER_MAP.remove();
+                } finally {
+                    WatermarkCaptureScope.leave();
+                }
             }
         });
 
@@ -713,7 +763,7 @@ public final class LeicaWatermark {
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 Object hold = param.args[1];
                 HoldState state = hold != null ? CAMERA_STATES.get(hold) : null;
-                if (state == null) return;
+                if (state == null || state.preset.isOverlay) return;
                 try {
                     Map<?, ?> map = CAMERA_DEFER_MAP.get();
                     if (map == null || map.get("gain_map") == null) return;
@@ -743,36 +793,11 @@ public final class LeicaWatermark {
     }
 
     private static void hookCameraCaptureLifecycle(Symbols symbols) {
-        XposedBridge.hookMethod(symbols.method("WatermarkCapture.generate"), new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                beginCaptureScope();
-            }
-
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                endCaptureScope();
-            }
-        });
-    }
-
-    private static void beginCaptureScope() {
-        if (CAMERA_CAPTURE_STATES.get() == null) {
-            CAMERA_CAPTURE_STATES.set(new ArrayList<>());
-        }
+        WatermarkCaptureScope.install(symbols);
     }
 
     private static void trackCaptureState(HoldState state) {
-        List<HoldState> list = CAMERA_CAPTURE_STATES.get();
-        if (list != null && !list.contains(state)) list.add(state);
-    }
-
-    private static void endCaptureScope() {
-        List<HoldState> list = CAMERA_CAPTURE_STATES.get();
-        CAMERA_CAPTURE_STATES.remove();
-        if (list != null) {
-            for (HoldState state : list) state.recycleCached();
-        }
+        WatermarkCaptureScope.track(state, state::recycleCached);
     }
 
     // =========================================================================
@@ -860,6 +885,99 @@ public final class LeicaWatermark {
             }
         });
         return hold;
+    }
+
+    /**
+     * The photo's watermark.master.params carry the style id and, for an overlay, the composite text size and
+     * position; the gallery restores the overlay placement from them. Stock fills them in
+     * MasterWatermarkCreator.updateElementExtInfos from the style JSON (bitmaps[direction 4].composite), so the
+     * same call fills our hold.
+     */
+    private static void writeStockExtInfo(Symbols symbols, Object hold, String styleId, JSONObject json,
+            LeicaStyles.PhotoMeta meta) throws Throwable {
+        Object params = symbols.cls("WatermarkParams").getDeclaredConstructor().newInstance();
+        XposedHelpers.callMethod(params, "setStyleId", styleId);
+        JSONObject composite = overlayComposite(json);
+        if (composite != null) {
+            XposedHelpers.callMethod(params, "setCompositeExtInfo", (Object) new int[] {
+                    composite.optInt("textSize", 1), composite.optInt("position", 3)});
+        }
+        // The element records (stock MasterWatermarkElementProcessor.processElement): the gallery restores each element's
+        // visibility, text source and content from them, per bitmap direction (0 left .. 5 background).
+        final String[] setters = {"setElementExtInfosLeft", "setElementExtInfosTop", "setElementExtInfosRight",
+                "setElementExtInfosBottom", "setElementExtInfosOverlay", "setElementExtInfosBackground"};
+        org.json.JSONArray bitmaps = json != null ? json.optJSONArray("bitmaps") : null;
+        for (int i = 0; bitmaps != null && i < bitmaps.length(); i++) {
+            JSONObject bitmap = bitmaps.optJSONObject(i);
+            int direction = bitmap != null ? bitmap.optInt("direction", -1) : -1;
+            org.json.JSONArray elements = bitmap != null ? bitmap.optJSONArray("elements") : null;
+            if (direction < 0 || direction >= setters.length || elements == null) continue;
+            java.util.ArrayList<byte[]> records = new java.util.ArrayList<>();
+            for (int k = 0; k < elements.length(); k++) {
+                JSONObject element = elements.optJSONObject(k);
+                if (element != null) records.add(elementExtRecord(element, meta));
+            }
+            XposedHelpers.callMethod(params, setters[direction], records);
+        }
+        symbols.method("WatermarkCreator.updateExtInfos").invoke(null, hold, params);
+    }
+
+    /**
+     * AiWatermarkElementExtInfo.toByteBuffer: id, textSource, content[512], aiContent[512], bitmapResName[256],
+     * bitmapType, bitmap[256], visible (1545 bytes, little endian). The exif line (textSource 1) carries the camera's own
+     * f-number in {@code content}: the photo's EXIF FNumber is cut to one decimal (f/1.58 is stored as 1.5), and the
+     * gallery returns whatever the element record holds.
+     */
+    private static byte[] elementExtRecord(JSONObject element, LeicaStyles.PhotoMeta meta) {
+        java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(1545).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        out.putInt(element.optInt("id"));
+        boolean visible = element.optBoolean("visible", true);
+        JSONObject content = element.optJSONObject("content");
+        int textSource = -1;
+        String text = "";
+        String aiText = "";
+        if (visible && content != null && "text".equals(content.optString("type"))) {
+            textSource = content.optInt("textSource", -1);
+            if (textSource == -1 || textSource == 6) text = content.optString("content", "");
+            else if (textSource == 5) aiText = content.optString("aiContent", "");
+        }
+        if (content != null && content.optInt("textSource", -1) == 1 && meta != null && meta.aperture > 0) {
+            text = LeicaStyles.formatApertureStr(meta.aperture);
+        }
+        out.putShort((short) textSource);
+        putPadded(out, text, 512);
+        putPadded(out, aiText, 512);
+        putPadded(out, "", 256);
+        out.putShort((short) 0);
+        putPadded(out, "", 256);
+        out.put((byte) (visible ? 1 : 0));
+        return out.array();
+    }
+
+    private static void putPadded(java.nio.ByteBuffer out, String value, int size) {
+        byte[] bytes = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] field = new byte[size];
+        System.arraycopy(bytes, 0, field, 0, Math.min(size, bytes.length));
+        out.put(field);
+    }
+
+    private static JSONObject overlayComposite(JSONObject json) {
+        org.json.JSONArray bitmaps = json != null ? json.optJSONArray("bitmaps") : null;
+        if (bitmaps == null) return null;
+        for (int i = 0; i < bitmaps.length(); i++) {
+            JSONObject b = bitmaps.optJSONObject(i);
+            if (b != null && b.optInt("direction", -1) == 4) return b.optJSONObject("composite");
+        }
+        return null;
+    }
+
+    private static Bitmap stockScale(Bitmap src, int w, int h) {
+        if (src == null || src.isRecycled()) return null;
+        try {
+            return (Bitmap) stockScaler.invoke(null, w, h, src);
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException("stock watermark scaler failed", error);
+        }
     }
 
     private static int referenceWidth(LeicaEngine.Metrics m) {
@@ -962,6 +1080,8 @@ public final class LeicaWatermark {
         final boolean isPreview;
         private LeicaEngine.RenderLayers cachedLayers;
         private LeicaEngine.RenderLayers liveGlLayers;
+        // Set on holds made by downscale: their layers are this hold's layers, area-scaled.
+        volatile HoldState layerSource;
 
         HoldState(
                 LeicaStyles.StylePreset preset,
@@ -1037,6 +1157,15 @@ public final class LeicaWatermark {
 
         private LeicaEngine.RenderLayers renderYuvLayersLocked() {
             LeicaEngine.Metrics eff = effectiveMetrics;
+            HoldState source = layerSource;
+            if (source != null) {
+                LeicaEngine.RenderLayers src = source.getOrRenderYuv();
+                return new LeicaEngine.RenderLayers(
+                        eff,
+                        src.borderBgColor,
+                        stockScale(src.excludedBitmap, eff.canvasW, eff.canvasH),
+                        stockScale(src.overlayMainBitmap, eff.canvasW, eff.canvasH));
+            }
             LeicaEngine.RenderLayers raw = LeicaEngine.render(
                     preset, eff.imgW, eff.imgH, meta, assetDir, null, bgChoice, hasselbladBadge, true);
             LeicaEngine.Metrics rm = raw.metrics;

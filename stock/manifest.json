@@ -1,6 +1,7 @@
 {
   "sources": {
-    "pma110": "OPPO Find X9 Ultra (PMA110), system 17.0.1.200",
+    "pma110": "OPPO Find X9 Ultra (PMA110), system 17.0.2.300",
+    "pma110-1200": "OPPO Find X9 Ultra (PMA110), system 17.0.1.200 (libmsnativefilter.so only: the current ROM's drops the POP effects)",
     "pmw110": "OPPO Find X10 (PMW110), PMW110_11.A.01_001_202609190059",
     "rmx5200": "realme RMX5200, RMX5200_11_A.01",
     "x8u": "OPPO Find X8 Ultra",
@@ -11,54 +12,12 @@
   },
   "files": [
     {
-      "out": "module/payload/algo/libAlgoInterface.so",
-      "kind": "bsdiff",
-      "from": "pma110:/odm/lib64/libAlgoInterface.so",
-      "made_by": "tools/patch_algo_interface.py",
-      "sha256": "dfd1d312673e30bdd86857b054c95e9b0d76618c428ca759bfda48a51a5ee4be",
-      "stock_sha256": "e7d6ff3aff5147bb4feb31d31f35a2b0699118949800390fd76f1895442846c6"
-    },
-    {
-      "out": "module/payload/algo/libmsnativefilter.so",
-      "kind": "bsdiff",
-      "from": "pma110:/odm/lib64/libmsnativefilter.so",
-      "made_by": "tools/patch_msnativefilter.py",
-      "sha256": "9850a76f3d78f4fbd8a0a17ac348d688d7907094eba776f02ed918ddf0ea07ab",
-      "stock_sha256": "b97df91e697f6689b4c49800d4ba1461829fd2ba6de9cb63885b65b1891e7ecf"
-    },
-    {
-      "out": "module/payload/audio_policy_volumes.xml",
-      "kind": "text",
-      "from": "pma110:/odm/etc/audio/audio_policy_volumes.xml",
-      "made_by": "tools/patch_audio_volumes.py",
-      "sha256": "cb77cdf3496a151e2e1bc495eb488dadd45c5506754bfabcf36bc150064b7140",
-      "stock_sha256": "abd499cb62656209b7b6f7c684b2b827e3d8f226850d9773f7a9d3ed1e39b3b9"
-    },
-    {
-      "out": "module/payload/camera_unit_config",
-      "kind": "text",
-      "from": "pma110:/odm/etc/camera/config/camera_unit_config",
-      "sha256": "62bbfd05345590aff707fbe0d1d633fbd75e6944d7a0336e0f1d11e80427b9d9",
-      "stock_sha256": "c602e60fb1fee322a4a1398388eb9109c2027ed0e08cf07fd0dc57d3038d5198",
-      "reformat": {
-        "indent": 2,
-        "newline": true
-      }
-    },
-    {
-      "out": "module/payload/camera_unit_feature_config.protobuf",
-      "kind": "bsdiff",
-      "from": "pma110:/odm/etc/camera/config/camera_unit_feature_config.protobuf",
-      "sha256": "6bfd582a7b9b95df00867b477e6aea8e218b0d69a26e1fb81d1cdcf11b1ba054",
-      "stock_sha256": "99ac0d65d4e792ccc9680122ad5add4750c0e8f67457c21a7a0980338476b019"
-    },
-    {
       "out": "module/payload/face200m/oplus_camera_preview_decision_config.json",
       "kind": "text",
-      "from": "module:module/payload/oplus_camera_preview_decision_config.json",
+      "from": "module:module/system/odm/etc/camera/config/oplus_camera_preview_decision_config.json",
       "made_by": "tools/patch_200m_face.py",
-      "sha256": "c4c76bfaaf113a99c70208b0b6b75789dd56d7a5e089306e789579fc3bee96d0",
-      "stock_sha256": "40a7edb2c5cbc951f98f7fd1fb6fc67342459b91bcb2146ee88ca616ce511f80",
+      "sha256": "c6412d510ed3de88654edc9bb84d49f4b874e48811c413434eaad8fd214589d6",
+      "stock_sha256": "849db57ef4260b610038c267d1cc38ebe142a2373c5e3ad3980235babcd5ff3b",
       "reformat": {
         "indent": 2,
         "newline": true
@@ -69,29 +28,8 @@
       "kind": "text",
       "from": "module:module/payload/unlock25mp/oplus_camera_preview_decision_config.json",
       "made_by": "tools/patch_200m_face.py",
-      "sha256": "dc699e52fe8b2c297dad69729d7e5276278dfccd71ef97ad2d1639318af22bdb",
-      "stock_sha256": "957fb5f061c2f0dfab0ad305779060b24db60aa04d5d97c55b2068fc5af785ba"
-    },
-    {
-      "out": "module/payload/gamma/gamma_preview_hdr_conf.json",
-      "kind": "copy",
-      "from": "rmx5200:/odm/etc/camera/gamma_photo_hdr_conf.json",
-      "sha256": "b18cb05b573d6044bbc05ecb4fa0e219dccb453812a9aa4e12a4bce26b0d7226",
-      "stock_sha256": "b18cb05b573d6044bbc05ecb4fa0e219dccb453812a9aa4e12a4bce26b0d7226"
-    },
-    {
-      "out": "module/payload/gamma/gamma_preview_sdr_conf.json",
-      "kind": "copy",
-      "from": "rmx5200:/odm/etc/camera/gamma_preview_sdr_conf.json",
-      "sha256": "6efeba1fa017a5a06f2ad9ad8f4871c2f341554106c1ce7efd2b9693754c482a",
-      "stock_sha256": "6efeba1fa017a5a06f2ad9ad8f4871c2f341554106c1ce7efd2b9693754c482a"
-    },
-    {
-      "out": "module/payload/gamma/gamma_quick_sdr_conf.json",
-      "kind": "copy",
-      "from": "rmx5200:/odm/etc/camera/gamma_photo_sdr_conf.json",
-      "sha256": "6efeba1fa017a5a06f2ad9ad8f4871c2f341554106c1ce7efd2b9693754c482a",
-      "stock_sha256": "6efeba1fa017a5a06f2ad9ad8f4871c2f341554106c1ce7efd2b9693754c482a"
+      "sha256": "43a622815bc337ca1335c388aeba20e636c26f93e499110582c3c6b1a439f783",
+      "stock_sha256": "6e043dcc53c6cc5ac045f2d72294afc85c8ad8abb7385340c374341d28fb57ca"
     },
     {
       "out": "module/payload/gr_adjustment_lmt/CWCM16Lut0",
@@ -346,30 +284,6 @@
       "stock_sha256": "eefbfbad0b4e08cdd3928a3f047647811d62163f2279ecff3f5656e56a7084ce"
     },
     {
-      "out": "module/payload/isp/com.qti.tuned.lighthousemain.bin",
-      "kind": "bsdiff",
-      "from": "pma110:/odm/lib64/camera/com.qti.tuned.lighthousemain.bin",
-      "made_by": "tools/opengate/build_opengate.py",
-      "sha256": "d3a86a9d8e07c92ab650bce2618f6af5b041511c2670ec2d345e8e88a3364b45",
-      "stock_sha256": "5bfc94c544d4693549f8c6aef0b55c2a218e13f077fbd5d0b19133001087c982"
-    },
-    {
-      "out": "module/payload/isp/com.qti.tuned.lighthousetele.bin",
-      "kind": "bsdiff",
-      "from": "pma110:/odm/lib64/camera/com.qti.tuned.lighthousetele.bin",
-      "made_by": "tools/opengate/build_opengate.py",
-      "sha256": "7aeb55c480a480a17382d16acfaea3a4b2e52e69f426762823e6344e81868c87",
-      "stock_sha256": "5e1e98b9972d5b43469443a4eaec091521343a02bfb806b0339f8d32ffbc9dcd"
-    },
-    {
-      "out": "module/payload/isp/com.qti.tuned.lighthousewide.bin",
-      "kind": "bsdiff",
-      "from": "pma110:/odm/lib64/camera/com.qti.tuned.lighthousewide.bin",
-      "made_by": "tools/opengate/build_opengate.py",
-      "sha256": "652aee674c2c7141561538f2ade07972df13b6023099f39a8121caded330a8a9",
-      "stock_sha256": "8ba98b7ec360972e3ffe8b7b6fee033e7ba45efd004233585b205d11a9f2bddb"
-    },
-    {
       "out": "module/payload/master_color/looks/x8u/LMTLut0",
       "kind": "copy",
       "from": "x8u:/odm/etc/camera/basictone/lmt/LMTLut0",
@@ -437,73 +351,15 @@
       "out": "module/payload/monopan/monopan_helper",
       "kind": "build",
       "built_by": "app/src/main/cpp/CMakeLists.txt (monopan_helper)",
-      "sha256": "0411d44805b50a1ed0f9a9b312f991bfdf6c56c8747292c8de2da4bf5af22433"
+      "sha256": "83c8ceff4e9fca6121829728bbf54e5474b1d126e9cfbc3ef0d313277b0e5163"
     },
     {
       "out": "module/payload/og/camera.oemlayer.uilayer.so",
       "kind": "bsdiff",
       "from": "pma110:/odm/lib64/camera.oemlayer.uilayer.so",
       "made_by": "tools/opengate/uilayer/build_uilayer.py",
-      "sha256": "150bcadf479504b5b283d559e801ce21f8148670737fb37c1405ec86fa5dea88",
+      "sha256": "bb01a61e5ae23104e187a603e5b0bc894d5af113c239202356b696bb8c70e62a",
       "stock_sha256": "7a01e265f34ef5d3256b8541bb17b25cde4e1d3a1125f45bd0fa74b4abe3ba9f"
-    },
-    {
-      "out": "module/payload/oplus_camera_algo_switch_config",
-      "kind": "text",
-      "from": "pma110:/odm/etc/camera/config/oplus_camera_algo_switch_config",
-      "sha256": "e2a0578f31bdd23ed64d8332c6249b4435b5f900831f32cc3b7d48cb863a2980",
-      "stock_sha256": "281af5f9650d881160bf59e2f7377e2b4da76dc7e6945b1c5e8389a8745d931a",
-      "decrypt": true,
-      "reformat": {
-        "indent": 2,
-        "newline": false
-      }
-    },
-    {
-      "out": "module/payload/oplus_camera_aps_config",
-      "kind": "text",
-      "from": "pma110:/odm/etc/camera/config/oplus_camera_aps_config",
-      "sha256": "bb5b736300942b89400772135a88803e005ff5a6a3afd00a60db94a67cc0b598",
-      "stock_sha256": "2301933b114b412ec3aa9e9a31595e39c0d019f4610f257c13975f76f5d64d0d",
-      "decrypt": true,
-      "reformat": {
-        "indent": 2,
-        "newline": false
-      }
-    },
-    {
-      "out": "module/payload/oplus_camera_config",
-      "kind": "text",
-      "from": "pma110:/odm/etc/camera/config/oplus_camera_config",
-      "sha256": "a02607e2ab117cd95c8becb800e97d32921628be9c06a399855c51cec950a3eb",
-      "stock_sha256": "b5022a756464d6db7fd8660268253e3ddc0108d99b947df8fa4ace56f28cc5a1",
-      "decrypt": true,
-      "reformat": {
-        "indent": 2,
-        "newline": false
-      }
-    },
-    {
-      "out": "module/payload/oplus_camera_preview_decision_config.json",
-      "kind": "text",
-      "from": "pma110:/odm/etc/camera/config/oplus_camera_preview_decision_config.json",
-      "sha256": "40a7edb2c5cbc951f98f7fd1fb6fc67342459b91bcb2146ee88ca616ce511f80",
-      "stock_sha256": "a1f8a65251716922a6561138fdbc0431554fc0b15d942abf236fd6bec51e80f6",
-      "decrypt": true
-    },
-    {
-      "out": "module/payload/setting_Retro/SimTool_Master.ini",
-      "kind": "text",
-      "from": "pma110:/odm/etc/camera/basictone/setting/SimTool_Master.ini",
-      "sha256": "6af33f551609bbe1724d259e659eb588c7a258b3692c7b7c60d6f95a8c80ee8f",
-      "stock_sha256": "5172115204586d27e021acd16c92b6d6fca865b44dc7b39709337fb714d72748"
-    },
-    {
-      "out": "module/payload/setting_Retro/SimTool_Photo_Master.ini",
-      "kind": "text",
-      "from": "pma110:/odm/etc/camera/basictone/setting/SimTool_Photo_Master.ini",
-      "sha256": "1fdea6b25ecbf450048927effb4ce9b4d0c524ae2de26ae343e3d3528a6af383",
-      "stock_sha256": "60ac5cd9dfc299f57794c82d5557f529f188e02182e24f6c15d9e3e90f86a28f"
     },
     {
       "out": "module/payload/unlock25mp/lighthousemain",
@@ -540,287 +396,167 @@
     {
       "out": "module/payload/unlock25mp/oplus_camera_aps_config",
       "kind": "text",
-      "from": "module:module/payload/oplus_camera_aps_config",
+      "from": "module:module/system/odm/etc/camera/config/oplus_camera_aps_config",
       "made_by": "tools/patch_25mp.py",
-      "sha256": "9eca4bcdb732e4eb353fc21f42deeee70246a96ca2c05f005b30ef82585d4c52",
-      "stock_sha256": "bb5b736300942b89400772135a88803e005ff5a6a3afd00a60db94a67cc0b598"
+      "sha256": "d578a21729482810b182ec129f817b83c72416dc44e440fb3e3d422e011c1ac6",
+      "stock_sha256": "be93e5dddcdd7528423ea4a6ea37c5b259aaed38d7b058d7602359f6ada0ca56"
     },
     {
       "out": "module/payload/unlock25mp/oplus_camera_preview_decision_config.json",
       "kind": "text",
-      "from": "module:module/payload/oplus_camera_preview_decision_config.json",
+      "from": "module:module/system/odm/etc/camera/config/oplus_camera_preview_decision_config.json",
       "made_by": "tools/patch_25mp.py",
-      "sha256": "957fb5f061c2f0dfab0ad305779060b24db60aa04d5d97c55b2068fc5af785ba",
-      "stock_sha256": "40a7edb2c5cbc951f98f7fd1fb6fc67342459b91bcb2146ee88ca616ce511f80",
+      "sha256": "6e043dcc53c6cc5ac045f2d72294afc85c8ad8abb7385340c374341d28fb57ca",
+      "stock_sha256": "849db57ef4260b610038c267d1cc38ebe142a2373c5e3ad3980235babcd5ff3b",
       "reformat": {
         "indent": 2,
         "newline": true
       }
     },
     {
-      "out": "module/payload/x10_basictone/lmt/LMTPhotoLut0",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/lmt/LMTPhotoLut0",
-      "sha256": "3915aacd01c23b858d4ac30c81aa631a8f0cd63e7b553ce0054516a5cae86dea",
-      "stock_sha256": "3915aacd01c23b858d4ac30c81aa631a8f0cd63e7b553ce0054516a5cae86dea"
+      "out": "module/system/odm/etc/audio/audio_policy_volumes.xml",
+      "kind": "text",
+      "from": "pma110:/odm/etc/audio/audio_policy_volumes.xml",
+      "made_by": "tools/patch_audio_volumes.py",
+      "sha256": "cb77cdf3496a151e2e1bc495eb488dadd45c5506754bfabcf36bc150064b7140",
+      "stock_sha256": "abd499cb62656209b7b6f7c684b2b827e3d8f226850d9773f7a9d3ed1e39b3b9"
     },
     {
-      "out": "module/payload/x10_basictone/lmt/LMTPhotoLut1",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/lmt/LMTPhotoLut1",
-      "sha256": "768ac262b2f8982c41921896cd8b8ad8c32dcb744cac0728c83f9876307d5147",
-      "stock_sha256": "768ac262b2f8982c41921896cd8b8ad8c32dcb744cac0728c83f9876307d5147"
+      "out": "module/system/odm/etc/camera/basictone/setting_Retro/SimTool_Master.ini",
+      "kind": "text",
+      "from": "pma110:/odm/etc/camera/basictone/setting/SimTool_Master.ini",
+      "sha256": "6af33f551609bbe1724d259e659eb588c7a258b3692c7b7c60d6f95a8c80ee8f",
+      "stock_sha256": "5172115204586d27e021acd16c92b6d6fca865b44dc7b39709337fb714d72748"
     },
     {
-      "out": "module/payload/x10_basictone/lmt/LMTPhotoLut2",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/lmt/LMTPhotoLut2",
-      "sha256": "0b362583f0592143939d022a5c207c5b99c333bd25d13dad5a25420dc83a99d8",
-      "stock_sha256": "0b362583f0592143939d022a5c207c5b99c333bd25d13dad5a25420dc83a99d8"
+      "out": "module/system/odm/etc/camera/basictone/setting_Retro/SimTool_Photo_Master.ini",
+      "kind": "text",
+      "from": "pma110:/odm/etc/camera/basictone/setting/SimTool_Photo_Master.ini",
+      "sha256": "1fdea6b25ecbf450048927effb4ce9b4d0c524ae2de26ae343e3d3528a6af383",
+      "stock_sha256": "60ac5cd9dfc299f57794c82d5557f529f188e02182e24f6c15d9e3e90f86a28f"
     },
     {
-      "out": "module/payload/x10_basictone/lmt/LMTPhotoLut3",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/lmt/LMTPhotoLut3",
-      "sha256": "0ee1767f72a86696b41380e63b6b92c1a6b2bce4119fbb746b74ddfa0c757bfe",
-      "stock_sha256": "0ee1767f72a86696b41380e63b6b92c1a6b2bce4119fbb746b74ddfa0c757bfe"
+      "out": "module/system/odm/etc/camera/config/camera_unit_config",
+      "kind": "text",
+      "from": "pma110:/odm/etc/camera/config/camera_unit_config",
+      "sha256": "62bbfd05345590aff707fbe0d1d633fbd75e6944d7a0336e0f1d11e80427b9d9",
+      "stock_sha256": "c602e60fb1fee322a4a1398388eb9109c2027ed0e08cf07fd0dc57d3038d5198",
+      "reformat": {
+        "indent": 2,
+        "newline": true
+      }
     },
     {
-      "out": "module/payload/x10_basictone/lmt/SCLut0",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/lmt/SCLut0",
-      "sha256": "e036880141d41fe6d6a873320c890ad6ed08899bad3b24507b368c5472f21eec",
-      "stock_sha256": "e036880141d41fe6d6a873320c890ad6ed08899bad3b24507b368c5472f21eec"
+      "out": "module/system/odm/etc/camera/config/camera_unit_feature_config.protobuf",
+      "kind": "bsdiff",
+      "from": "pma110:/odm/etc/camera/config/camera_unit_feature_config.protobuf",
+      "sha256": "a7046ebc8a661dc4532afa3b690d49112e3ffeec38fd947bbb6c82dd207c8751",
+      "stock_sha256": "99ac0d65d4e792ccc9680122ad5add4750c0e8f67457c21a7a0980338476b019"
     },
     {
-      "out": "module/payload/x10_basictone/lmt/SCLut1",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/lmt/SCLut1",
-      "sha256": "d955df80d7f152e3a56420a3e4fcb072f127cb7eb19b3662d65237ee603a85d7",
-      "stock_sha256": "d955df80d7f152e3a56420a3e4fcb072f127cb7eb19b3662d65237ee603a85d7"
+      "out": "module/system/odm/etc/camera/config/oplus_camera_algo_switch_config",
+      "kind": "text",
+      "from": "pma110:/odm/etc/camera/config/oplus_camera_algo_switch_config",
+      "sha256": "46ecb43933c9fc7baf037ab35a5def5f54442c0b97b64031293cef9608c13d94",
+      "stock_sha256": "b7ce00ab1c9267e3fb80378fdca041e5c6b3fe5e3e4c2b935bd232bd92e0c29e",
+      "decrypt": true,
+      "reformat": {
+        "indent": 2,
+        "newline": false
+      }
     },
     {
-      "out": "module/payload/x10_basictone/lmt/SCLut2",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/lmt/SCLut2",
-      "sha256": "66f0ff46c441a718487d9e13316c6683d5a4e09916c0df6a3528e9bea4880e33",
-      "stock_sha256": "66f0ff46c441a718487d9e13316c6683d5a4e09916c0df6a3528e9bea4880e33"
+      "out": "module/system/odm/etc/camera/config/oplus_camera_aps_config",
+      "kind": "text",
+      "from": "pma110:/odm/etc/camera/config/oplus_camera_aps_config",
+      "sha256": "be93e5dddcdd7528423ea4a6ea37c5b259aaed38d7b058d7602359f6ada0ca56",
+      "stock_sha256": "3ff3aa25e3cf0da39bc86501db4a025d9ed8a5ca08da64867370c219f9256a40",
+      "decrypt": true,
+      "reformat": {
+        "indent": 2,
+        "newline": false
+      }
     },
     {
-      "out": "module/payload/x10_basictone/lmt/SCLut3",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/lmt/SCLut3",
-      "sha256": "ffb402d8cb0bbb519a1af86bda5f72bb5ffb8091baec102d55a49e119ab9bbbc",
-      "stock_sha256": "ffb402d8cb0bbb519a1af86bda5f72bb5ffb8091baec102d55a49e119ab9bbbc"
+      "out": "module/system/odm/etc/camera/config/oplus_camera_config",
+      "kind": "text",
+      "from": "pma110:/odm/etc/camera/config/oplus_camera_config",
+      "sha256": "42ab1499753997a39877dca2934e29a91b371457cb681112b8af3e450aaf36a8",
+      "stock_sha256": "54b4c0161402bec58cfcaf902a2c43fad39b49e3cdfd660777b5172df8489df3",
+      "decrypt": true,
+      "reformat": {
+        "indent": 2,
+        "newline": false
+      }
     },
     {
-      "out": "module/payload/x10_basictone/lmt/SCLut4",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/lmt/SCLut4",
-      "sha256": "8d82f11f30254d87d3525f24a4b1b300cabaae94bbdf3f2d9ea24f2ffce3bb06",
-      "stock_sha256": "8d82f11f30254d87d3525f24a4b1b300cabaae94bbdf3f2d9ea24f2ffce3bb06"
+      "out": "module/system/odm/etc/camera/config/oplus_camera_preview_decision_config.json",
+      "kind": "text",
+      "from": "pma110:/odm/etc/camera/config/oplus_camera_preview_decision_config.json",
+      "sha256": "849db57ef4260b610038c267d1cc38ebe142a2373c5e3ad3980235babcd5ff3b",
+      "stock_sha256": "d47d1d54182d68f854620e69dfdccbc38e21e7a452a93dd2aeaa5ea713e120b3",
+      "decrypt": true
     },
     {
-      "out": "module/payload/x10_basictone/lmt/SCLut5",
+      "out": "module/system/odm/etc/camera/gamma_preview_hdr_conf.json",
       "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/lmt/SCLut5",
-      "sha256": "40d31c01773331da4f6651e1e1d522300c43108e67a59ee7e3d3cdc6e823ad58",
-      "stock_sha256": "40d31c01773331da4f6651e1e1d522300c43108e67a59ee7e3d3cdc6e823ad58"
+      "from": "rmx5200:/odm/etc/camera/gamma_photo_hdr_conf.json",
+      "sha256": "b18cb05b573d6044bbc05ecb4fa0e219dccb453812a9aa4e12a4bce26b0d7226",
+      "stock_sha256": "b18cb05b573d6044bbc05ecb4fa0e219dccb453812a9aa4e12a4bce26b0d7226"
     },
     {
-      "out": "module/payload/x10_basictone/lmt/SCLut6",
+      "out": "module/system/odm/etc/camera/gamma_preview_sdr_conf.json",
       "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/lmt/SCLut6",
-      "sha256": "a702467c68f65dedf19ed40a8f57d90f1972c52b8c04c193c281e5fca198cee3",
-      "stock_sha256": "a702467c68f65dedf19ed40a8f57d90f1972c52b8c04c193c281e5fca198cee3"
+      "from": "rmx5200:/odm/etc/camera/gamma_preview_sdr_conf.json",
+      "sha256": "6efeba1fa017a5a06f2ad9ad8f4871c2f341554106c1ce7efd2b9693754c482a",
+      "stock_sha256": "6efeba1fa017a5a06f2ad9ad8f4871c2f341554106c1ce7efd2b9693754c482a"
     },
     {
-      "out": "module/payload/x10_basictone/lmt/SCLut7",
+      "out": "module/system/odm/etc/camera/gamma_quick_sdr_conf.json",
       "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/lmt/SCLut7",
-      "sha256": "6cb6c16de69ffac9f08c4606203a84dbacccf359edf81892f2756e9ee7859dd0",
-      "stock_sha256": "6cb6c16de69ffac9f08c4606203a84dbacccf359edf81892f2756e9ee7859dd0"
+      "from": "rmx5200:/odm/etc/camera/gamma_photo_sdr_conf.json",
+      "sha256": "6efeba1fa017a5a06f2ad9ad8f4871c2f341554106c1ce7efd2b9693754c482a",
+      "stock_sha256": "6efeba1fa017a5a06f2ad9ad8f4871c2f341554106c1ce7efd2b9693754c482a"
     },
     {
-      "out": "module/payload/x10_basictone/lmt/SCLut8",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/lmt/SCLut8",
-      "sha256": "fdbb8c608aa3946ad6d481cf43cede7e6773dd54b439f00a0644320a0166b7e3",
-      "stock_sha256": "fdbb8c608aa3946ad6d481cf43cede7e6773dd54b439f00a0644320a0166b7e3"
+      "out": "module/system/odm/lib64/camera/com.qti.tuned.lighthousemain.bin",
+      "kind": "bsdiff",
+      "from": "pma110:/odm/lib64/camera/com.qti.tuned.lighthousemain.bin",
+      "made_by": "tools/opengate/build_opengate.py",
+      "sha256": "d3a86a9d8e07c92ab650bce2618f6af5b041511c2670ec2d345e8e88a3364b45",
+      "stock_sha256": "5bfc94c544d4693549f8c6aef0b55c2a218e13f077fbd5d0b19133001087c982"
     },
     {
-      "out": "module/payload/x10_basictone/palette/HDR/SC16Lut0",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/HDR/SC16Lut0",
-      "sha256": "694f087ef1d1fa32723f84a932cd8e32ad36800f96a7cd25ad6365256e52da78",
-      "stock_sha256": "694f087ef1d1fa32723f84a932cd8e32ad36800f96a7cd25ad6365256e52da78"
+      "out": "module/system/odm/lib64/camera/com.qti.tuned.lighthousetele.bin",
+      "kind": "bsdiff",
+      "from": "pma110:/odm/lib64/camera/com.qti.tuned.lighthousetele.bin",
+      "made_by": "tools/opengate/build_opengate.py",
+      "sha256": "7aeb55c480a480a17382d16acfaea3a4b2e52e69f426762823e6344e81868c87",
+      "stock_sha256": "5e1e98b9972d5b43469443a4eaec091521343a02bfb806b0339f8d32ffbc9dcd"
     },
     {
-      "out": "module/payload/x10_basictone/palette/HDR/SC16Lut1",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/HDR/SC16Lut1",
-      "sha256": "ad281da87cc9ff59422fdc0107a364abf2102b336117f3f24f6d80967a17a8aa",
-      "stock_sha256": "ad281da87cc9ff59422fdc0107a364abf2102b336117f3f24f6d80967a17a8aa"
+      "out": "module/system/odm/lib64/camera/com.qti.tuned.lighthousewide.bin",
+      "kind": "bsdiff",
+      "from": "pma110:/odm/lib64/camera/com.qti.tuned.lighthousewide.bin",
+      "made_by": "tools/opengate/build_opengate.py",
+      "sha256": "62e20e3c00f3fc2416b4db94f512efa046706c06934d67159c3b9fd9307def47",
+      "stock_sha256": "8ba98b7ec360972e3ffe8b7b6fee033e7ba45efd004233585b205d11a9f2bddb"
     },
     {
-      "out": "module/payload/x10_basictone/palette/HDR/SC16Lut2",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/HDR/SC16Lut2",
-      "sha256": "8da8aca255cb6895ea9fbf67db6e738d2dc7144dffba0d65432bbbceafbb0a42",
-      "stock_sha256": "8da8aca255cb6895ea9fbf67db6e738d2dc7144dffba0d65432bbbceafbb0a42"
+      "out": "module/system/odm/lib64/libAlgoInterface.so",
+      "kind": "bsdiff",
+      "from": "pma110:/odm/lib64/libAlgoInterface.so",
+      "made_by": "tools/patch_algo_interface.py",
+      "sha256": "ce4ffa632f956f89603259bbfa7b392f72e8e88b7149cec4814a3eff6c8fd5b6",
+      "stock_sha256": "cbe088de7e079217dcd779edf106a374702d0b82bd23e0bd98bc5cf80068d1b6"
     },
     {
-      "out": "module/payload/x10_basictone/palette/HDR/SC16Lut3",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/HDR/SC16Lut3",
-      "sha256": "b72680c2af5f162837390a354e2ce71586b81be8f729dc6102a0a7cb9ea657da",
-      "stock_sha256": "b72680c2af5f162837390a354e2ce71586b81be8f729dc6102a0a7cb9ea657da"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/HDR/SC16Lut4",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/HDR/SC16Lut4",
-      "sha256": "45c26b247cc62abd4ab9529160baeab3c068d1e2d192d87867907462812423f3",
-      "stock_sha256": "45c26b247cc62abd4ab9529160baeab3c068d1e2d192d87867907462812423f3"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/HDR/SC16Lut5",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/HDR/SC16Lut5",
-      "sha256": "fd4d798a6840b922d0e7bfaa9c56bb41d258ad8dccb37f3b576c8bb76bc6a611",
-      "stock_sha256": "fd4d798a6840b922d0e7bfaa9c56bb41d258ad8dccb37f3b576c8bb76bc6a611"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/HDR/SC16Lut6",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/HDR/SC16Lut6",
-      "sha256": "f3a7739006e16bf9d7e074d594eadc821b612f6e13f121cd0b1d86e34249e5f5",
-      "stock_sha256": "f3a7739006e16bf9d7e074d594eadc821b612f6e13f121cd0b1d86e34249e5f5"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/HDR/SC16Lut7",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/HDR/SC16Lut7",
-      "sha256": "7265cf25cfd3ca7e75cfe25e19eca377ce69d77f8289176aed622e919c0b4f78",
-      "stock_sha256": "7265cf25cfd3ca7e75cfe25e19eca377ce69d77f8289176aed622e919c0b4f78"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/HDR/SC16Lut8",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/HDR/SC16Lut8",
-      "sha256": "38496c97d6419b4f77d9e50231062f45002db632e7f67ce177e7dab89577b6d0",
-      "stock_sha256": "38496c97d6419b4f77d9e50231062f45002db632e7f67ce177e7dab89577b6d0"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/SDR/SC16Lut0",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/SDR/SC16Lut0",
-      "sha256": "694f087ef1d1fa32723f84a932cd8e32ad36800f96a7cd25ad6365256e52da78",
-      "stock_sha256": "694f087ef1d1fa32723f84a932cd8e32ad36800f96a7cd25ad6365256e52da78"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/SDR/SC16Lut1",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/SDR/SC16Lut1",
-      "sha256": "ad281da87cc9ff59422fdc0107a364abf2102b336117f3f24f6d80967a17a8aa",
-      "stock_sha256": "ad281da87cc9ff59422fdc0107a364abf2102b336117f3f24f6d80967a17a8aa"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/SDR/SC16Lut2",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/SDR/SC16Lut2",
-      "sha256": "8da8aca255cb6895ea9fbf67db6e738d2dc7144dffba0d65432bbbceafbb0a42",
-      "stock_sha256": "8da8aca255cb6895ea9fbf67db6e738d2dc7144dffba0d65432bbbceafbb0a42"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/SDR/SC16Lut3",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/SDR/SC16Lut3",
-      "sha256": "b72680c2af5f162837390a354e2ce71586b81be8f729dc6102a0a7cb9ea657da",
-      "stock_sha256": "b72680c2af5f162837390a354e2ce71586b81be8f729dc6102a0a7cb9ea657da"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/SDR/SC16Lut4",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/SDR/SC16Lut4",
-      "sha256": "45c26b247cc62abd4ab9529160baeab3c068d1e2d192d87867907462812423f3",
-      "stock_sha256": "45c26b247cc62abd4ab9529160baeab3c068d1e2d192d87867907462812423f3"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/SDR/SC16Lut5",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/SDR/SC16Lut5",
-      "sha256": "fd4d798a6840b922d0e7bfaa9c56bb41d258ad8dccb37f3b576c8bb76bc6a611",
-      "stock_sha256": "fd4d798a6840b922d0e7bfaa9c56bb41d258ad8dccb37f3b576c8bb76bc6a611"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/SDR/SC16Lut6",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/SDR/SC16Lut6",
-      "sha256": "f3a7739006e16bf9d7e074d594eadc821b612f6e13f121cd0b1d86e34249e5f5",
-      "stock_sha256": "f3a7739006e16bf9d7e074d594eadc821b612f6e13f121cd0b1d86e34249e5f5"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/SDR/SC16Lut7",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/SDR/SC16Lut7",
-      "sha256": "7265cf25cfd3ca7e75cfe25e19eca377ce69d77f8289176aed622e919c0b4f78",
-      "stock_sha256": "7265cf25cfd3ca7e75cfe25e19eca377ce69d77f8289176aed622e919c0b4f78"
-    },
-    {
-      "out": "module/payload/x10_basictone/palette/SDR/SC16Lut8",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/palette/SDR/SC16Lut8",
-      "sha256": "38496c97d6419b4f77d9e50231062f45002db632e7f67ce177e7dab89577b6d0",
-      "stock_sha256": "38496c97d6419b4f77d9e50231062f45002db632e7f67ce177e7dab89577b6d0"
-    },
-    {
-      "out": "module/payload/x10_basictone/setting/SimTool_Palette_Photo_Night.ini",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/setting/SimTool_Palette_Photo_Night.ini",
-      "sha256": "554e12a781fa2cc1ad2db8b102b398d41d23b93be6ec1fafc103ab4fb832c4c9",
-      "stock_sha256": "554e12a781fa2cc1ad2db8b102b398d41d23b93be6ec1fafc103ab4fb832c4c9"
-    },
-    {
-      "out": "module/payload/x10_basictone/setting/SimTool_Palette_Photo_Normal.ini",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/setting/SimTool_Palette_Photo_Normal.ini",
-      "sha256": "554e12a781fa2cc1ad2db8b102b398d41d23b93be6ec1fafc103ab4fb832c4c9",
-      "stock_sha256": "554e12a781fa2cc1ad2db8b102b398d41d23b93be6ec1fafc103ab4fb832c4c9"
-    },
-    {
-      "out": "module/payload/x10_basictone/setting/SimTool_Palette_Photo_Portrait.ini",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/setting/SimTool_Palette_Photo_Portrait.ini",
-      "sha256": "554e12a781fa2cc1ad2db8b102b398d41d23b93be6ec1fafc103ab4fb832c4c9",
-      "stock_sha256": "554e12a781fa2cc1ad2db8b102b398d41d23b93be6ec1fafc103ab4fb832c4c9"
-    },
-    {
-      "out": "module/payload/x10_basictone/setting/SimTool_Preview_Palette_Normal.ini",
-      "kind": "copy",
-      "from": "pmw110:/odm/etc/camera/basictone/setting/SimTool_Preview_Palette_Normal.ini",
-      "sha256": "bdd2965393a3438961a72d1376cef0ff4fe3f42a1c60b4daa64d27ab820d2306",
-      "stock_sha256": "bdd2965393a3438961a72d1376cef0ff4fe3f42a1c60b4daa64d27ab820d2306"
-    },
-    {
-      "out": "module/system/odm/lib64/libBasicTonePhoto.so",
-      "kind": "build",
-      "built_by": "tools/basictone_router/build.py",
-      "sha256": "271ba67f6dd3a72eb1ba181256a7a0355ae76ef9fff1cb7dc279502ba99daabe"
-    },
-    {
-      "out": "module/system/odm/lib64/libBasicTonePhotoX10.so",
-      "kind": "copy",
-      "from": "pmw110:/odm/lib64/libBasicTonePhoto.so",
-      "sha256": "56ef69910177f1766d2ca922da0c1aa3ef1893ecc9b3892cff986bfc112a95cc",
-      "stock_sha256": "56ef69910177f1766d2ca922da0c1aa3ef1893ecc9b3892cff986bfc112a95cc"
-    },
-    {
-      "out": "module/system/odm/lib64/libBasicTonePhotoX9.so",
-      "kind": "copy",
-      "from": "pma110:/odm/lib64/libBasicTonePhoto.so",
-      "sha256": "65f19d10c926d86a8fdf871ce4bd4bb67125f6086957481684a92788a44fa7dc",
-      "stock_sha256": "65f19d10c926d86a8fdf871ce4bd4bb67125f6086957481684a92788a44fa7dc"
+      "out": "module/system/odm/lib64/libmsnativefilter.so",
+      "kind": "bsdiff",
+      "from": "pma110-1200:/odm/lib64/libmsnativefilter.so",
+      "made_by": "tools/patch_msnativefilter.py",
+      "sha256": "9850a76f3d78f4fbd8a0a17ac348d688d7907094eba776f02ed918ddf0ea07ab",
+      "stock_sha256": "1468143a7fd647170e4083abe9857e61d2a6fe9179e9fad008578c8417d592dd"
     }
   ]
 }

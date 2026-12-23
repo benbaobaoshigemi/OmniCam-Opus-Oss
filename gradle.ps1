@@ -1,22 +1,29 @@
-# The one way to run Gradle on this tree. Gradle keys its execution history and incremental state by absolute path, and
-# Gradle refuses the non-ASCII project path, so the tree is always built through the same drive letter: a second letter
-# for the same tree mixes two histories and yields an APK without the latest classes.
+# Keep a stable ASCII path for Gradle; refuse to build an unrelated checkout.
 param([Parameter(ValueFromRemainingArguments = $true)][string[]] $GradleArgs)
 $ErrorActionPreference = 'Stop'
 $drive = 'O'
-$project = $PSScriptRoot
-foreach ($line in (subst)) {
-    if ($line -match '^([A-Z]):\\: => (.+)$' -and $Matches[2].TrimEnd('\') -eq $project.TrimEnd('\') -and $Matches[1] -ne $drive) {
-        subst "$($Matches[1]):" /D
+$driveRoot = "${drive}:\"
+$project = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\')
+
+function Get-GradleDriveTarget {
+    foreach ($line in (subst)) {
+        if ($line -match '^([A-Z]):\\: => (.+)$' -and $Matches[1] -eq $drive) {
+            return [IO.Path]::GetFullPath($Matches[2]).TrimEnd('\')
+        }
     }
 }
-if (-not (Test-Path "$($drive):\")) {
-    subst "$($drive):" $project
-    if ($LASTEXITCODE -ne 0) { throw "Unable to map $($drive): to the project." }
-} elseif (-not (Test-Path "$($drive):\gradle.ps1")) {
-    throw "$($drive): is taken by something else."
+
+if (-not (Test-Path -LiteralPath $driveRoot)) {
+    subst "${drive}:" $project
+    # Another invocation may have acquired the same mapping concurrently. Always validate it below.
 }
-Push-Location "$($drive):\"
+$actual = Get-GradleDriveTarget
+if (-not $actual -and $project -eq "${drive}:") { $actual = $project }
+if (-not [string]::Equals($actual, $project, [StringComparison]::OrdinalIgnoreCase) -or
+    -not (Test-Path -LiteralPath (Join-Path $driveRoot 'gradlew.bat') -PathType Leaf)) {
+    throw "$driveRoot does not point to this checkout: $project (actual: $actual)."
+}
+Push-Location $driveRoot
 try {
     & .\gradlew.bat --no-watch-fs --console=plain @GradleArgs
     if ($LASTEXITCODE -ne 0) { throw 'Gradle build failed.' }

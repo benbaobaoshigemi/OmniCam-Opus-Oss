@@ -1,4 +1,4 @@
-// Adobe looks (kind 15, looks/adobe_<brand>_<name>.bin, looks/basic_standard.bin): 33^3 float16 tables from the 11-stop ProPhoto D50
+// Adobe looks (kind 15, looks/adobe_<brand>_<name>.bin, looks/basic_standard.bin): 33^3 float16 tables from the 11-stop linear P3
 // scene-linear axis (matching style_film.cpp) to display-linear P3 in [0, 1]. The input is the Adobe Standard scene; the file holds
 // one table per colour temperature (the profiles' forward matrices change with it), blended at the frame's (1/T).
 #include <algorithm>
@@ -35,24 +35,26 @@ public:
     Mat3 ppToP3{};
     double scale = 1.0;
 
+    double filterAxis(double code) const override {
+        const double scene = kNormalTop * (code <= kAxisNormal ? ppDecode(code / kAxisNormal)
+            : std::exp2((code - kAxisNormal) * kHeadroomStops / (1 - kAxisNormal)));
+        return sceneToAxis(scene * scale);
+    }
+
+    bool filter(const Vec3 &u, float out[3]) const override {
+        style::clampToDisplay(cube(table, grid, u), out);
+        return true;
+    }
+
     void render(const Vec3 &scene, float out[3]) const override {
         const Vec3 pp = {scene[0] * scale, scene[1] * scale, scene[2] * scale};
-        Vec3 p3 = xform(ppToP3, pp);
-        double lum = 0.2289746 * p3[0] + 0.6917385 * p3[1] + 0.0792869 * p3[2];
-        if (lum <= 0.0) {
-            p3 = {0.0, 0.0, 0.0};
-        } else {
-            double mn = std::min({p3[0], p3[1], p3[2]});
-            double r = (lum - mn) / lum;
-            constexpr double kTh = 0.95, kMargin = 1.0 - kTh;
-            if (r > kTh) {
-                double u = (r - kTh) / kMargin;
-                double s = (kTh + kMargin * (u / (1.0 + u))) / r;
-                for (int c = 0; c < 3; ++c) p3[c] = lum + s * (p3[c] - lum);
-            }
-        }
+        // Invert bake_adobe_transfer.py's P3-to-ProPhoto transform before
+        // indexing the ACR samples. The axis itself defines the gamut bounds.
+        const Vec3 p3 = xform(ppToP3, pp);
         const Vec3 u = {sceneToAxis(p3[0]), sceneToAxis(p3[1]), sceneToAxis(p3[2])};
-        style::clampToDisplay(cube(table, grid, u), out);
+        if (table.empty()) {
+            for (int c = 0; c < 3; ++c) out[c] = float(u[c]);
+        } else filter(u, out);
     }
 };
 
@@ -82,6 +84,7 @@ public:
         renderer->scale = style::proPhotoGain(grey, key);
         if (!(renderer->scale > 0)) return nullptr;
         renderer->ppToP3 = mul(inv(kP3ToXyz), mul(cat(kD50, kD65), kProPhotoToXyz));
+        if (key.params.count("filter_base")) return renderer;
         renderer->grid = look->grid;
         // The two tables around the frame's colour temperature, blended in 1/T (the ends hold).
         const std::vector<float> &t = look->temperatures;

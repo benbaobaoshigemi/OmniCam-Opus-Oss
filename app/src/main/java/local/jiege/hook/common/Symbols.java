@@ -64,10 +64,14 @@ public final class Symbols {
         return symbols;
     }
 
+    private record ResolutionTarget(String section, ClassLoader loader, String apkPath, String dataDir) {}
+    private static ResolutionTarget currentTarget;
+
     /** Resolves the symbols of one app section; never throws (missing symbols are logged). */
-    public static Symbols install(String section, ClassLoader loader, String apkPath, String dataDir) {
+    public static synchronized Symbols install(String section, ClassLoader loader, String apkPath, String dataDir) {
+        ResolutionTarget target = new ResolutionTarget(section, loader, apkPath, dataDir);
+        if (target.equals(currentTarget)) return current;
         Symbols symbols = new Symbols(loader);
-        current = symbols;
         long start = System.currentTimeMillis();
         String how = "error";
         JSONObject spec = null;
@@ -100,6 +104,8 @@ public final class Symbols {
             JSONObject entry = spec == null ? null : spec.optJSONObject(id);
             if (entry == null || !entry.optBoolean("optional")) missing++;
         }
+        current = symbols;
+        currentTarget = missing == 0 && spec != null ? target : null;
         Diagnostics.begin(section, loader, apkPath, symbols.resolved.size(), missing);
         return symbols;
     }

@@ -60,7 +60,7 @@ public final class PhocusWatermark {
             Collections.synchronizedMap(new WeakHashMap<>());
     private static final ThreadLocal<AssemblyCtx> CAMERA_ASSEMBLY_CTX = new ThreadLocal<>();
     private static final ThreadLocal<Map<?, ?>> CAMERA_DEFER_MAP = new ThreadLocal<>();
-    private static final ThreadLocal<List<HoldState>> CAMERA_CAPTURE_STATES = new ThreadLocal<>();
+
 
     private static final CustomWatermarkSupport.HoldFields HOLD_FIELDS =
             CustomWatermarkSupport.SHARED_HOLD_FIELDS;
@@ -658,14 +658,21 @@ public final class PhocusWatermark {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
                 Map<?, ?> map = param.args[2] instanceof Map ? (Map<?, ?>) param.args[2] : null;
+                Map<?, ?> previous = CAMERA_DEFER_MAP.get();
+                if (previous != null) param.setObjectExtra("jiege.phocus.previousDeferMap", previous);
                 CAMERA_DEFER_MAP.set(map);
-                beginCaptureScope();
+                WatermarkCaptureScope.enter();
             }
 
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
-                CAMERA_DEFER_MAP.remove();
-                endCaptureScope();
+                try {
+                    Object previous = param.getObjectExtra("jiege.phocus.previousDeferMap");
+                    if (previous instanceof Map<?, ?> map) CAMERA_DEFER_MAP.set(map);
+                    else CAMERA_DEFER_MAP.remove();
+                } finally {
+                    WatermarkCaptureScope.leave();
+                }
             }
         });
 
@@ -707,40 +714,11 @@ public final class PhocusWatermark {
     }
 
     private static void hookCameraCaptureLifecycle(Symbols symbols) {
-        XposedBridge.hookMethod(symbols.method("WatermarkCapture.generate"), new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                beginCaptureScope();
-            }
-
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                endCaptureScope();
-            }
-        });
-    }
-
-    private static void beginCaptureScope() {
-        if (CAMERA_CAPTURE_STATES.get() == null) {
-            CAMERA_CAPTURE_STATES.set(new ArrayList<>());
-        }
+        WatermarkCaptureScope.install(symbols);
     }
 
     private static void trackCaptureState(HoldState state) {
-        List<HoldState> list = CAMERA_CAPTURE_STATES.get();
-        if (list != null && !list.contains(state)) {
-            list.add(state);
-        }
-    }
-
-    private static void endCaptureScope() {
-        List<HoldState> list = CAMERA_CAPTURE_STATES.get();
-        CAMERA_CAPTURE_STATES.remove();
-        if (list != null) {
-            for (HoldState state : list) {
-                state.recycleCached();
-            }
-        }
+        WatermarkCaptureScope.track(state, state::recycleCached);
     }
 
     // =========================================================================

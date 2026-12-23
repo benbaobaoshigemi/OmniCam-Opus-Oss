@@ -164,7 +164,7 @@ internal fun RecipeListScreen(
     val context = LocalContext.current
     var applied by remember { mutableIntStateOf(0) }
     val saved = remember(actions.revision) { recipes.list(context) }
-    val current = remember(applied, actions.revision) { recipes.capture(store) }
+    val current = remember(applied, actions.revision) { recipes.selected(store) }
     var renaming by remember { mutableStateOf<LookRecipe?>(null) }
     var deleting by remember { mutableStateOf<LookRecipe?>(null) }
     var deleteVisible by remember { mutableStateOf(false) }
@@ -184,11 +184,20 @@ internal fun RecipeListScreen(
         } else {
             item(key = "recipes") {
                 UiGroup(footer = "点一条即可套用，长按可重命名或删除；只改${recipes.title}引擎，不影响其他引擎。") {
+                    CouiRadioRow(
+                        title = "暂存",
+                        selected = current.isEmpty(),
+                        onClick = {
+                            recipes.apply(store, null)
+                            applied++
+                        },
+                    )
+                    UiDivider()
                     saved.forEachIndexed { pos, recipe ->
                         RecipeRow(
                             recipe = recipe,
                             summary = recipes.summary(recipe),
-                            selected = recipe.values == current,
+                            selected = recipe.id == current,
                             onApply = {
                                 recipes.apply(store, recipe)
                                 applied++

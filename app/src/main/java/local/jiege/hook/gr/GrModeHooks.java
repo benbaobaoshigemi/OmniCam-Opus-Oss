@@ -128,24 +128,17 @@ final class GrModeHooks {
 
     /** App side: GrMode borrows professional, photo-mode and BaseMode implementations. */
     private static void hookAppModeInheritance(Symbols symbols) throws Throwable {
-        // Enter GR through BaseMode without changing either watermark switch.
-        SuperCall.inherit(symbols.cls("GrMode").getDeclaredMethod("onStart"),
-            symbols.cls("BaseMode").getDeclaredMethod("onStart"));
         SuperCall.inherit(symbols.method("GrMode.zoomConfig"), symbols.method("ProMode.zoomConfig"));
         SuperCall.inherit(symbols.method("GrMode.modeId"), symbols.method("PhotoMode.modeId"));
         SuperCall.inherit(symbols.method("GrMode.zoomDefault"), symbols.method("Mode.zoomDefault"));
         SuperCall.inherit(symbols.method("GrMode.rawMenu"), symbols.method("ProMode.rawMenu"));
         SuperCall.inherit(symbols.method("GrMode.baseRawMenu"), symbols.method("Mode.rawMenu"));
 
-        // Both watermark controls use the professional mode's menu availability.
-        final Method professionalSwitch = SuperCall.pin(symbols.method("ProMode.menuSwitch"));
+        // The camera's own GrMode shows only its GR watermark entry (pref_watermark_gr_capture_switch_key) and hides the
+        // professional one; the watermark keys stay with that decision.
         XposedBridge.hookMethod(symbols.method("GrMode.menuSwitch"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                String key = (String) param.args[0];
-                if ("pref_watermark_capture_switch_key".equals(key) || "pref_watermark_gr_capture_switch_key".equals(key)) {
-                    param.setResult(XposedBridge.invokeOriginalMethod(professionalSwitch, param.thisObject,
-                        new Object[] {"pref_watermark_capture_switch_key"}));
-                } else if (SOFT_LIGHT_MENU.equals(key)) {
+                if (SOFT_LIGHT_MENU.equals(param.args[0])) {
                     // The professional mode hides the pull-down soft light entry; GR shows it where the camera supports soft light.
                     param.setResult(XposedHelpers.callMethod(param.thisObject, "getSupportFunction", SOFT_LIGHT_FUNCTION));
                 }

@@ -328,6 +328,15 @@ public final class PhocusEngine {
             int topY = roundToInt(36.0 * scale + imgH);
             drawScaledOverlay(canvas, assetDir, assetName,
                 (cw - logoW) / 2, topY, logoW, logoH, bitmapPaint);
+        } else if (sid == 10 || sid == 17) {
+            double hDp = sid == 10
+                ? (isLandscape ? 150.0 : 110.0)
+                : (isLandscape ? 134.0 : 127.0);
+            String logoName = sid == 10
+                ? (isLandscape ? "christmas_2026_horizontal.webp" : "christmas_2026_vertical.webp")
+                : (isLandscape ? "new_year_2027_horizontal.webp" : "new_year_2027_vertical.webp");
+            int bannerH = Math.max(1, roundToInt(hDp * scale));
+            drawScaledOverlay(canvas, assetDir, logoName, 0, ch - bannerH, cw, bannerH, bitmapPaint);
         } else if (sid == 13 || sid == 14) {
             double hDp;
             String backName;

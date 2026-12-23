@@ -1714,16 +1714,23 @@
       "Value": "-20"
     },
     {
+      "VendorTag": "com.oplus.color.palette.portrait.lut.weight",
+      "Type": "Float",
+      "Count": "1",
+      "Value": "0.85"
+    },
+    {
       "VendorTag": "com.oplus.final.bitmap.scale.type",
       "Type": "Int32",
       "Count": "1",
       "Value": "3"
     },
     {
-      "VendorTag": "com.oplus.color.palette.portrait.lut.weight",
-      "Type": "Float",
-      "Count": "1",
-      "Value": "0.85"
+      "VendorTag": "com.oplus.aps.portrait.mask.xor.key",
+      "Type": "Byte",
+      "Count": "16",
+      "Value": "79, 80, 80, 79, 80, 77, 83, 75, 165, 90, 60, 195, 105, 150, 240, 15",
+      "Comment": "portrait_mask_jpeg XOR key 16B, hex 4F 50 50 4F 50 4D 53 4B A5 5A 3C C3 69 96 F0 0F; Gallery must use the same"
     }
   ]
 }

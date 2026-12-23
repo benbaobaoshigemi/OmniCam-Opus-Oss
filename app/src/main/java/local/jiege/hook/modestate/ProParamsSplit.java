@@ -15,7 +15,7 @@ import local.jiege.hook.filters.ProParamsRecord;
  * manual flags) apart for master and GR. Both modes run the same Pro implementation and read one set of stored
  * parameters; here each mode has its own. On a mode switch the parameters of the mode left are saved as one text
  * under a per-mode key and the entered mode's saved parameters are put back; a mode without a record starts on Auto.
- * The Auto/Pro gear itself is kept apart by ModeStateSplit. After the switch's preview setup the parameter bar is
+ * Only these two modes own the Auto/Pro gear. After the switch's preview setup the parameter bar is
  * refreshed to show the entered mode's values.
  */
 public final class ProParamsSplit {
@@ -23,7 +23,7 @@ public final class ProParamsSplit {
     private static final String RECORD_PREFIX = "pref_jiege_pro_params_mode_";
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     /** Set when a switch has put another mode's parameters in place and the bar still shows the old ones. */
-    private static volatile boolean pending;
+    private static volatile String pending;
 
     private ProParamsSplit() {}
 
@@ -38,34 +38,16 @@ public final class ProParamsSplit {
     private static void install(final ClassLoader classLoader) {
         final Symbols symbols = Symbols.get();
         symbols.method("DataKeys.prefs");
-        XposedBridge.hookMethod(symbols.method("ModeSwitch.switch"), new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam param) {
-                String from = (String) param.args[0];
-                String to = (String) param.args[1];
-                if (from == null || to == null || from.equals(to)) return;
-                try {
-                    if (isPro(from)) {
-                        DataStore.put(symbols, classLoader, recordKey(symbols, from), ProParamsRecord.write(ProParamStore.snapshot(symbols, classLoader)));
-                    }
-                    if (isPro(to)) {
-                        String text = (String) DataStore.get(symbols, classLoader, recordKey(symbols, to), "");
-                        ProParamStore.set(symbols, classLoader, text.isEmpty() ? null : ProParamsRecord.parse(text));
-                        pending = true;
-                        Log.i(TAG, from + " -> " + to + (text.isEmpty() ? ": Auto (first visit)" : ": restored"));
-                    }
-                } catch (Throwable error) {
-                    Log.e(TAG, "swap failed " + from + " -> " + to, error);
-                }
-            }
-        });
         XposedBridge.hookMethod(symbols.method("CaptureParams.beforePreview"), new XC_MethodHook() {
             @Override protected void afterHookedMethod(final MethodHookParam param) {
-                if (!pending) return;
+                String mode = pending;
+                if (mode == null) return;
                 try {
-                    if (!isPro((String) symbols.get("FeaturePresenter.modeName", param.thisObject))) return;
-                    pending = false;
+                    if (!mode.equals(symbols.get("FeaturePresenter.modeName", param.thisObject))) return;
+                    pending = null;
                     MAIN.post(() -> {
                         try {
+                            if (!mode.equals(CameraMode.current())) return;
                             ProParamStore.refreshPanel(symbols, param.thisObject);
                         } catch (Throwable error) {
                             Log.e(TAG, "parameter bar refresh failed", error);
@@ -79,8 +61,27 @@ public final class ProParamsSplit {
         Log.i(TAG, "installed");
     }
 
-    private static boolean isPro(String mode) {
-        return "professional".equals(mode) || "gr".equals(mode);
+    private static Object gear;
+    private static Object gearKey(Symbols symbols, String mode) throws Throwable {
+        return symbols.call("DataKeys.cameraPrefs", null, String.class, "key_master_mode_auto_option_jiege_" + mode);
+    }
+
+    static void switchMode(Symbols symbols, ClassLoader loader, String from, String to) throws Throwable {
+        if (!CameraMode.isProMode(from) && !CameraMode.isProMode(to)) return;
+        if (gear == null) gear = DataStore.key(symbols, "Keys.proAuto", "key_master_mode_auto_option");
+        if (CameraMode.isProMode(from)) {
+            Object auto = DataStore.get(symbols, loader, gear, Boolean.TRUE);
+            DataStore.put(symbols, loader, gearKey(symbols, from), auto.toString());
+            DataStore.put(symbols, loader, recordKey(symbols, from), ProParamsRecord.write(ProParamStore.snapshot(symbols, loader)));
+        }
+        pending = null;
+        if (CameraMode.isProMode(to)) {
+            String auto = (String) DataStore.get(symbols, loader, gearKey(symbols, to), "true");
+            String text = (String) DataStore.get(symbols, loader, recordKey(symbols, to), "");
+            DataStore.put(symbols, loader, gear, Boolean.valueOf(auto));
+            ProParamStore.set(symbols, loader, text.isEmpty() ? null : ProParamsRecord.parse(text));
+            pending = to;
+        }
     }
 
     private static Object recordKey(Symbols symbols, String mode) throws Throwable {

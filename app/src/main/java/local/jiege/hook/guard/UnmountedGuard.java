@@ -1,6 +1,21 @@
 package local.jiege.hook.guard;
 
+import android.system.ErrnoException;
 import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.StandardCopyOption;
+import java.util.Properties;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import local.jiege.hook.common.DataStore;
@@ -13,54 +28,127 @@ import local.jiege.hook.common.Symbols;
  * every app when Zygisk Next's denylist is on (the 10007 ad-block module turns it on at each boot).
  * KernelSU also drops an app's profile when the app is reset (pm uninstall-system-updates).
  * The camera then reads its stock feature config and never builds the GR / POP mode UI; entering
- * those modes crashes or hangs (RetroCameraUIContainer.showUIInternal). ModuleEntry installs no
- * features then, and this guard keeps the camera out of GR / POP.
+ * those modes crashes or hangs (RetroCameraUIContainer.showUIInternal). ModuleEntry skips payload-dependent features then, and this guard keeps the camera out of GR / POP.
  */
 public final class UnmountedGuard {
     private static final String TAG = "UnmountedGuard";
-    /** Bind-mounted from /data by the KSU module, so it sits on another device than its directory. */
-    private static final String FEATURE_CONFIG = "/odm/etc/camera/config/camera_unit_feature_config.protobuf";
-    /** Bound over the Hybrid Mount overlay of /odm/lib64; the stock library sits on the same device as its directory. */
-    private static final String ROUTED_LIBRARY = "/odm/lib64/libAlgoInterface.so";
+    private static final String MANIFEST = "assets/essential-odm-payload.properties";
+
+    private static final String CACHE_NAME = "omnicam-odm-verified-v1.properties";
+    private static final int MAX_CACHE_BYTES = 8192;
 
     private static volatile Object modeKey;
     private static volatile boolean logged;
 
     private UnmountedGuard() {}
 
-    /** Files the module adds and the stock ROM does not have, for a VFS redirector that keeps the directory's device. */
-    private static final String MODULE_LUT = "/odm/etc/camera/meishe_lut/polaroid_sdr.mslut";
-    private static final String MODULE_LIBRARY = "/odm/lib64/libBasicTonePhotoX10.so";
+    public static boolean checkGallery(String dataDir) {
+        MountedPayload.State state = inspect(false, dataDir);
+        Diagnostics.setEssentialPayloadVerified(state.galleryReady());
+        if (!state.galleryReady()) Log.i(TAG, "gallery payload unavailable: " + state.detail());
+        return state.galleryReady();
+    }
 
-    /** Both the config binds under /odm/etc and the library binds under /odm/lib64 are there. */
-    public static boolean filesMounted() {
-        try {
-            if (Os.stat(FEATURE_CONFIG).st_dev != Os.stat("/odm/etc/camera/config").st_dev
-                && Os.stat(ROUTED_LIBRARY).st_dev != Os.stat("/odm/lib64").st_dev) {
-                return true;
+    public static boolean checkCamera(String dataDir) {
+        MountedPayload.State state = inspect(true, dataDir);
+        Diagnostics.setEssentialPayloadVerified(state.cameraReady());
+        if (!state.cameraReady()) Log.i(TAG, "camera payload unavailable: " + state.detail());
+        return state.cameraReady();
+    }
+
+    private static MountedPayload.State inspect(boolean camera, String dataDir) {
+        final String apkPath = Symbols.modulePath();
+        if (apkPath == null) return new MountedPayload.State(false, false, false, "module APK path unavailable");
+        try (ZipFile apk = new ZipFile(apkPath)) {
+            ZipEntry entry = apk.getEntry(MANIFEST);
+            if (entry == null) return new MountedPayload.State(false, false, false, "module APK payload manifest missing");
+            Properties expected = new Properties();
+            try (InputStream input = apk.getInputStream(entry)) {
+                expected.load(input);
             }
-        } catch (Exception ignored) {
-            // fall through to the module-only files
+            // handleLoadPackage runs before an Application object exists; its own app dataDir is already known.
+            File cache = cacheFile(dataDir);
+            Properties previous = readCache(cache);
+            Properties verified = new Properties();
+            MountedPayload.State state = MountedPayload.inspect(expected,
+                    path -> new FileInputStream("/odm/" + path),
+                    UnmountedGuard::openedIdentity, previous, verified, camera);
+            if (!verified.equals(previous) && !verified.isEmpty()) writeCache(cache, verified);
+            return state;
+        } catch (IOException | IllegalArgumentException | SecurityException ex) {
+            return new MountedPayload.State(false, false, false, "cannot read APK payload manifest: " + ex.getClass().getSimpleName());
         }
+    }
+
+    private static String openedIdentity(InputStream input) {
+        if (!(input instanceof FileInputStream file)) return null;
         try {
-            return Os.stat(MODULE_LUT).st_size > 0 && Os.stat(MODULE_LIBRARY).st_size > 0;
-        } catch (Exception error) {
-            return false;
+            StructStat stat = Os.fstat(file.getFD());
+            if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_ino <= 0 || stat.st_size <= 0
+                    || stat.st_mtim == null || stat.st_ctim == null) {
+                return null;
+            }
+            return stat.st_dev + ":" + stat.st_ino + ":" + stat.st_size + ":"
+                    + stat.st_mtim.tv_sec + ":" + stat.st_mtim.tv_nsec + ":"
+                    + stat.st_ctim.tv_sec + ":" + stat.st_ctim.tv_nsec;
+        } catch (ErrnoException | IOException | SecurityException ex) {
+            return null;
         }
     }
 
-    /**
-     * The gallery's palette and filters read the module's basictone and LUT files; with the stock
-     * ones the palette renders garbage, so the gallery features stay off.
-     */
-    public static void installGallery() {
-        Diagnostics.setFilesMounted(false);
-        Log.i(TAG, "module files not mounted in the gallery process, features off");
+    private static File cacheFile(String dataDir) {
+        if (dataDir == null || dataDir.isEmpty()) return null;
+        File cache = new File(dataDir, "cache");
+        // The app owns this existing private directory. Do not touch other locations or wait for it.
+        try {
+            return Files.isDirectory(cache.toPath(), LinkOption.NOFOLLOW_LINKS) ? new File(cache, CACHE_NAME) : null;
+        } catch (SecurityException ex) {
+            return null;
+        }
     }
 
-    public static void installCamera(ClassLoader classLoader) {
-        Diagnostics.setFilesMounted(false);
-        Log.i(TAG, "module files not mounted in the camera process, features off");
+    private static Properties readCache(File path) {
+        Properties result = new Properties();
+        if (path == null) return result;
+        try {
+            if (!Files.isRegularFile(path.toPath(), LinkOption.NOFOLLOW_LINKS)) return result;
+            try (InputStream input = Files.newInputStream(path.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                byte[] bytes = new byte[MAX_CACHE_BYTES];
+                int used = 0;
+                while (used < bytes.length) {
+                    int n = input.read(bytes, used, bytes.length - used);
+                    if (n < 0) break;
+                    if (n == 0) return new Properties();
+                    used += n;
+                }
+                if (used == bytes.length && input.read() != -1) return new Properties();
+                result.load(new ByteArrayInputStream(bytes, 0, used));
+            }
+        } catch (IOException | IllegalArgumentException | SecurityException ex) {
+            return new Properties();
+        }
+        return result;
+    }
+
+    private static void writeCache(File path, Properties verified) {
+        if (path == null) return;
+        File temporary = null;
+        try {
+            temporary = File.createTempFile("omnicam-odm-", ".tmp", path.getParentFile());
+            try (FileOutputStream output = new FileOutputStream(temporary)) {
+                verified.store(output, null);
+            }
+            Files.move(temporary.toPath(), path.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | SecurityException ex) {
+            // Cache is optional. If no atomic replacement is possible, keep full verification on misses.
+        } finally {
+            if (temporary != null) {
+                try { Files.deleteIfExists(temporary.toPath()); } catch (IOException | SecurityException ignored) { }
+            }
+        }
+    }
+
+    public static void installCameraFallback(ClassLoader classLoader) {
         Log.guard(TAG, "photo mode in place of GR / POP", () -> install(classLoader));
     }
 

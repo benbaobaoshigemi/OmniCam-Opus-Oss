@@ -1,5 +1,6 @@
 package local.jiege.hook.natural;
 
+import local.jiege.hook.modestate.CameraMode;
 import android.hardware.camera2.CaptureRequest;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -43,14 +44,7 @@ public final class NaturalMode {
 
     public static void installCamera(ClassLoader classLoader) {
         ROOT.mkdirs();
-        Log.guard(TAG, "soften mode isolation", () -> XposedBridge.hookMethod(
-            local.jiege.hook.common.Symbols.get().method("ModeSwitch.switch"), new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    String to = (String) param.args[1];
-                    if (to != null && !to.isEmpty())
-                        setSoftenMode(!"professional".equals(to) && !"gr".equals(to));
-                }
-            }));
+        CameraMode.onEnter(mode -> setSoftenMode(!CameraMode.isProMode(mode)));
         Log.guard(TAG, "settings sync", () -> XposedBridge.hookAllMethods(CaptureRequest.Builder.class, "build",
             new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {

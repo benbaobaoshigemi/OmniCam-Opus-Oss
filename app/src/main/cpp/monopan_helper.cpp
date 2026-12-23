@@ -9,7 +9,9 @@
 //   <job>/req    "w h variant" (written last; variant 1 MonoPan50, 2 MonoPan50 Pro)
 //   <job>/out.y  the grained luma, then <job>/done (the request is removed first)
 // usage: monopan_helper <library dir> <job dir>
+#include <cerrno>
 #include <dlfcn.h>
+#include <sys/file.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -111,6 +113,22 @@ int main(int argc, char **argv) {
         return 2;
     }
     const std::string libDir = argv[1], job = argv[2];
+    // Hold ownership of the job directory for this process's entire service lifetime.
+    // Taking the lock before vendor initialization prevents two workers consuming the same event.
+    const int jobDirectory = open(job.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (jobDirectory < 0) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "cannot open job directory: %s", std::strerror(errno));
+        return 4;
+    }
+    if (flock(jobDirectory, LOCK_EX | LOCK_NB) != 0) {
+        const int error = errno;
+        if (error == EWOULDBLOCK) return 0;
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "cannot lock job directory: %s", std::strerror(error));
+        return 4;
+    }
+    struct stat jobStat {};
+    if (fstat(jobDirectory, &jobStat) != 0 || !S_ISDIR(jobStat.st_mode)) return 4;
+    const uid_t owner = jobStat.st_uid;  // the camera app: it reads the results
     // The vendor library finds itself in /proc/self/maps by its own file name: it must be loaded from a real file.
     dlopen((libDir + "/libmpancxx_sh.so").c_str(), RTLD_NOW | RTLD_GLOBAL);
     void *lib = dlopen((libDir + "/libmialgo_monopan.so").c_str(), RTLD_NOW);
@@ -125,12 +143,6 @@ int main(int argc, char **argv) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "monopan entry points missing");
         return 3;
     }
-    struct stat jobStat {};
-    if (stat(job.c_str(), &jobStat) != 0) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag, "job directory missing: %s", job.c_str());
-        return 4;
-    }
-    const uid_t owner = jobStat.st_uid;  // the camera app: it reads the results
     const std::string clPath = libDir + "/mialgo_monopan_cl.bin";
     __android_log_print(ANDROID_LOG_INFO, kTag, "ready, job directory %s, owner %d", job.c_str(), int(owner));
 

@@ -31,7 +31,11 @@ from xiaomi_leica_watermark import (  # noqa: E402
 
 TILE = 475
 SHAPES = (("sketch_%s", 1.0), ("sketch_camera_%s", 1.5))  # file name, height / width
-STYLES = ("1", "2", "3", "4", "5", "67", "68", "69", "70", "88", "89", "90", "91", "92", "93", "94", "104", "111", "135")
+STYLES = ("1", "2", "202", "3", "4", "5", "67", "68", "69", "70", "270", "88", "89", "90", "91", "92", "93", "94", "104", "111", "135")
+# Copies of a Xiaomi style under a new id: id -> style it was copied from (same preset). The copy's template
+# lives in module/payload/leica_watermark/leica/<id>; it is staged into the engine's template folder while rendering.
+DERIVED = {"202": "2", "270": "70"}
+PAYLOAD_LEICA = os.path.normpath(os.path.join(HERE, "..", "module", "payload", "leica_watermark", "leica"))
 STYLE_PREFIX = "personalize_leica_"
 
 
@@ -203,28 +207,71 @@ def main():
     meta = sample_meta()
     width = 1080
 
+    only = os.environ.get("LEICA_SKETCH_ONLY")
     for sid in STYLES:
-        spec_json = build_skeleton_json(sid, meta)
-        json_path = os.path.join(out_dir, f"{STYLE_PREFIX}{sid}.json")
-        with open(json_path, "w", encoding="utf-8", newline="\n") as fp:
-            json.dump(spec_json, fp, indent=2, ensure_ascii=False)
-            fp.write("\n")
-
-        if not json_only:
-            info = get_style_info(sid)
-            framed = info.position != "in"
-            for name_tpl, ratio in SHAPES:
-                height = solve_framed_photo_size(sid, width, ratio, meta) if framed else round(width * ratio)
-                cropped = center_crop(photo, width, height)
-                card = render(
-                    cropped,
-                    WatermarkOptions(style_id=sid, model_render_mode="text", badge_brand="leica"),
-                    meta,
-                ).image
-                card = center_crop(card, TILE, round(TILE * ratio))
-                out_png = os.path.join(out_dir, f"{name_tpl % (STYLE_PREFIX + sid)}.png")
-                card.save(out_png, optimize=True)
+        if only and sid not in only.split(","):
+            continue
+        if sid in DERIVED:
+            render_derived(sid, photo, meta, width, out_dir, json_only)
+        else:
+            render_style(sid, sid, photo, meta, width, out_dir, json_only)
         print(sid, "ok")
+
+
+def render_derived(sid, photo, meta, width, out_dir, json_only):
+    """Skeleton JSON from the copy's template; cards are the base style's committed cards with only the pixels
+    that differ between the base and the copy renders (same photo, same crop) painted over with the frame white,
+    so the copy's cards keep the base cards' photo and everything else."""
+    import shutil
+    import tempfile
+    import numpy as np
+    from xiaomi_leica_watermark.models import DEFAULT_LEICA_ROOT
+    base = DERIVED[sid]
+    staged = DEFAULT_LEICA_ROOT / sid
+    shutil.copytree(os.path.join(PAYLOAD_LEICA, sid), staged)
+    DEFAULT_STYLE_PRESETS[sid] = dict(DEFAULT_STYLE_PRESETS[base])
+    tmp = tempfile.mkdtemp()
+    try:
+        render_style(sid, sid, photo, meta, width, out_dir, json_only, png_dir=tmp)
+        if not json_only:
+            render_style(base, base, photo, meta, width, tmp, False, png_dir=tmp)
+            for name_tpl, _ in SHAPES:
+                derived = np.asarray(Image.open(os.path.join(tmp, f"{name_tpl % (STYLE_PREFIX + sid)}.png")).convert("RGB")).astype(int)
+                plain = np.asarray(Image.open(os.path.join(tmp, f"{name_tpl % (STYLE_PREFIX + base)}.png")).convert("RGB")).astype(int)
+                changed = np.abs(derived - plain).sum(axis=2) > 0
+                card = np.array(Image.open(os.path.join(out_dir, f"{name_tpl % (STYLE_PREFIX + base)}.png")).convert("RGB"))
+                assert changed.shape == card.shape[:2]
+                card[changed] = (255, 255, 255)
+                Image.fromarray(card).save(os.path.join(out_dir, f"{name_tpl % (STYLE_PREFIX + sid)}.png"), optimize=True)
+    finally:
+        del DEFAULT_STYLE_PRESETS[sid]
+        shutil.rmtree(staged)
+        shutil.rmtree(tmp)
+
+
+def render_style(sid, style_id, photo, meta, width, out_dir, json_only, png_dir=None):
+    png_dir = png_dir or out_dir
+    spec_json = build_skeleton_json(style_id, meta)
+    spec_json["styleId"] = f"{STYLE_PREFIX}{sid}"
+    json_path = os.path.join(out_dir, f"{STYLE_PREFIX}{sid}.json")
+    with open(json_path, "w", encoding="utf-8", newline="\n") as fp:
+        json.dump(spec_json, fp, indent=2, ensure_ascii=False)
+        fp.write("\n")
+
+    if not json_only:
+        info = get_style_info(style_id)
+        framed = info.position != "in"
+        for name_tpl, ratio in SHAPES:
+            height = solve_framed_photo_size(style_id, width, ratio, meta) if framed else round(width * ratio)
+            cropped = center_crop(photo, width, height)
+            card = render(
+                cropped,
+                WatermarkOptions(style_id=style_id, model_render_mode="text", badge_brand="leica"),
+                meta,
+            ).image
+            card = center_crop(card, TILE, round(TILE * ratio))
+            out_png = os.path.join(png_dir, f"{name_tpl % (STYLE_PREFIX + sid)}.png")
+            card.save(out_png, optimize=True)
 
 
 if __name__ == "__main__":

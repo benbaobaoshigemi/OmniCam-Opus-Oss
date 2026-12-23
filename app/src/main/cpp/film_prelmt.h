@@ -1,4 +1,4 @@
-// Film grain before the LMT (film_prelmt.cpp builds the plan, film_proproc.cpp runs it inside the capture's ProProc pass).
+// Film grain before the LMT (film_prelmt.cpp builds the plan, capture_proproc.cpp runs it inside the capture's ProProc pass).
 #pragma once
 
 #include <cstdint>

@@ -29,15 +29,8 @@ import local.jiege.hook.common.Symbols;
 /**
  * Gallery multi-select "更多" menu: 批量编辑水印, between 调整日期与时间 and 合成 GIF.
  *
- * The photos go one by one through the stock photo editor, opened on its 水印 menu with the menu
- * bar hidden, so every photo is rendered and saved by the gallery itself (the saved file keeps the
- * unwatermarked original, which is what lets 无 remove a watermark). The first photo is the
- * preview: the user picks there and 保存 starts the batch. What was chosen goes to the others: a style is
- * applied the way the editor reapplies a photo's own style when it opens (MasterVM.onImagePack);
- * 无 (the off item next to the series) is selected the same way the user did. Then the editor's
- * 保存 is pressed. Every editor after the first runs on a private virtual display the gallery owns,
- * so the user can leave for other apps: an editor on that display stays visible to the system,
- * which lets the chain start the next one from the background and keeps the process alive.
+ * The first editor selects the operation. One background editor replays the choice
+ * in a fresh fragment for each eligible image.
  * Progress is a notification.
  */
 public final class BatchWatermark {
@@ -54,6 +47,7 @@ public final class BatchWatermark {
     /** Title id of the menu item; Resources.getText answers it with TITLE. */
     private static final int TITLE_ID = 0x7f3f0b01;
     private static final String TITLE = "批量编辑水印";
+    private static final int JPEG_ID = 0x7f3f0b02;
     private static final long SAVE_TIMEOUT_MS = 20000;
     /** The off item (无) in the watermark series row. */
     private static final String NONE = "picture3d_editor_id_watermark_master_none";
@@ -63,14 +57,18 @@ public final class BatchWatermark {
     private static boolean running;
     /** The first photo's choice: a style id, or none for 无. */
     private static String styleId;
-    /** The style and its operator as the first editor applied them (the operator keeps edited text). */
-    private static Object chosenStyle;
-    private static Object chosenOperator;
     private static boolean noneChosen;
-    private static int saved;
-    /** The batch editor on screen and whether its 保存 was pressed. */
-    private static WeakReference<Activity> current = new WeakReference<>(null);
-    private static boolean confirmed;
+    private static int saved, skippedRemoval;
+    private enum Phase { CHOOSING, APPLYING, READY_TO_SAVE, SAVE_REQUESTED, SAVE_CALL_FAILED, FAILED }
+    private static final class PhotoJob {
+        Phase phase = Phase.CHOOSING;
+        Uri resultUri;
+        Object editing, master, section;
+        boolean saveQueued;
+    }
+    private static volatile WeakReference<Activity> current = new WeakReference<>(null);
+    private static volatile PhotoJob currentJob;
+    private static int unverified;
 
     private BatchWatermark() {}
 
@@ -82,12 +80,28 @@ public final class BatchWatermark {
         Log.guard(TAG, "style capture and reapply", () -> hookStyle(symbols));
     }
 
+    // --- gallery picture watermark operator ---------------------------------------------------
+
+    private static boolean removable(Context app, Uri source) throws Exception {
+        Symbols symbols = Symbols.get();
+        Object manager = symbols.field("Gallery.manager").get(app);
+        Field broker = symbols.field("Gallery.broker");
+        Method method = symbols.method("PictureWatermark.query");
+        Constructor<?> constructor = method.getDeclaringClass().getDeclaredConstructor(broker.getType());
+        Object operator = constructor.newInstance(broker.get(manager));
+        android.os.Bundle request = new android.os.Bundle();
+        request.putParcelable("src_uri", source);
+        android.os.Bundle result = (android.os.Bundle) method.invoke(operator, request);
+        return result.getBoolean("watermark_result");
+    }
+
     // --- menu ---------------------------------------------------------------------------------
 
     private static void hookTitle() {
         XposedHelpers.findAndHookMethod(Resources.class, "getText", int.class, new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 if ((Integer) param.args[0] == TITLE_ID) param.setResult(TITLE);
+                if ((Integer) param.args[0] == JPEG_ID) param.setResult("转为JPEG");
             }
         });
     }
@@ -107,14 +121,30 @@ public final class BatchWatermark {
                     View view = (View) param.thisObject;
                     Object fill = param.args[1];
                     Object click = param.args[2];
+                    List<Uri> heif = new ArrayList<>();
                     param.args[1] = Proxy.newProxyInstance(classLoader, new Class<?>[] {function1}, (proxy, m, args) -> {
                         if (!"invoke".equals(m.getName())) return objectMethod(proxy, m, args);
                         Object result = XposedHelpers.callMethod(fill, "invoke", args[0]);
-                        addItem(view.getContext(), (List<Object>) args[0]);
+                        List<Object> items = (List<Object>) args[0];
+                        addItem(view.getContext(), items);
+                        if (click != null && !items.isEmpty()) {
+                            try {
+                                addJpeg(view.getContext(), items, click, heif);
+                            } catch (Throwable error) {
+                                Log.e(TAG, "JPEG menu", error);
+                            }
+                        }
                         return result;
                     });
                     param.args[2] = click == null ? null : Proxy.newProxyInstance(classLoader, new Class<?>[] {function2}, (proxy, m, args) -> {
                         if (!"invoke".equals(m.getName())) return objectMethod(proxy, m, args);
+                        if (titleOf(args[1]) == JPEG_ID) {
+                            if (BatchJpeg.start(view.getContext(), heif)) {
+                                Object owner = selection(click);
+                                if (owner != null) XposedHelpers.callMethod(owner, "exitSelectionMode");
+                            }
+                            return unit;
+                        }
                         if (titleOf(args[1]) != TITLE_ID) return XposedHelpers.callMethod(click, "invoke", args[0], args[1]);
                         choose(activity(view.getContext()), click);
                         return unit;
@@ -147,6 +177,35 @@ public final class BatchWatermark {
         Constructor<?> item = items.get(0).getClass().getDeclaredConstructor(int.class, boolean.class, boolean.class, boolean.class);
         item.setAccessible(true);
         items.add(at, item.newInstance(TITLE_ID, false, true, true));
+    }
+
+    private static void addJpeg(Context context, List<Object> items, Object click, List<Uri> heif) throws Throwable {
+        int pdf = context.getResources().getIdentifier("base_convert_photo_to_pdf_photopage", "string", context.getPackageName());
+        int at = -1;
+        boolean multi = false;
+        for (int i = 0; i < items.size(); i++) {
+            int title = titleOf(items.get(i));
+            if (title == JPEG_ID) return;
+            if (title == TITLE_ID) multi = true;
+            if (pdf != 0 && title == pdf) at = i + 1;
+        }
+        if (at < 0 && !multi) return;
+        Object owner = selection(click);
+        if (owner == null) return;
+        Object selected = XposedHelpers.callMethod(owner, "getSelectedItems");
+        if (!(selected instanceof Collection)) return;
+        List<Uri> images = new ArrayList<>();
+        for (Object path : (Collection<?>) selected) {
+            if (String.valueOf(path).contains("video")) continue;
+            Uri uri = contentUri(path);
+            if (uri != null) images.add(uri);
+        }
+        heif.clear();
+        heif.addAll(BatchJpeg.filter(context.getContentResolver(), images));
+        if (heif.isEmpty()) return;
+        Constructor<?> item = items.get(0).getClass().getDeclaredConstructor(int.class, boolean.class, boolean.class, boolean.class);
+        item.setAccessible(true);
+        items.add(at < 0 ? items.size() : at, item.newInstance(JPEG_ID, false, true, true));
     }
 
     /** MenuListPopupItem(titleId, isRedDotVisible, isEnabled, dismissWithWindowAnimation): the int field. */
@@ -285,10 +344,9 @@ public final class BatchWatermark {
         queue.addAll(uris);
         running = true;
         styleId = null;
-        chosenStyle = null;
-        chosenOperator = null;
         noneChosen = false;
-        saved = 0;
+        saved = skippedRemoval = 0;
+        unverified = 0;
         open(from, 0);
     }
 
@@ -296,7 +354,7 @@ public final class BatchWatermark {
         return step == 0;
     }
 
-    private static void open(Activity from, int step) {
+    private static void open(Context from, int step) {
         Intent intent = new Intent(Intent.ACTION_EDIT)
             .setDataAndType(queue.get(step), "image/*")
             .setClassName(from.getPackageName(), EDITOR)
@@ -344,6 +402,7 @@ public final class BatchWatermark {
 
     private static android.hardware.display.VirtualDisplay display;
     private static android.media.ImageReader frames;
+    private static android.os.HandlerThread frameThread;
     private static final String DISPLAY_NAME = "jiege-batch-watermark";
     private static final String CHANNEL = "jiege_batch_watermark";
     private static final int NOTIFICATION = 0x6a1e;
@@ -355,12 +414,12 @@ public final class BatchWatermark {
         if (display == null) {
             android.util.DisplayMetrics metrics = context.getResources().getDisplayMetrics();
             frames = android.media.ImageReader.newInstance(metrics.widthPixels, metrics.heightPixels, android.graphics.PixelFormat.RGBA_8888, 2);
-            android.os.HandlerThread thread = new android.os.HandlerThread("jiege-batch-frames");
-            thread.start();
+            frameThread = new android.os.HandlerThread("jiege-batch-frames");
+            frameThread.start();
             frames.setOnImageAvailableListener(reader -> {
                 android.media.Image image = reader.acquireLatestImage();
                 if (image != null) image.close();
-            }, new Handler(thread.getLooper()));
+            }, new Handler(frameThread.getLooper()));
             android.hardware.display.DisplayManager manager = context.getSystemService(android.hardware.display.DisplayManager.class);
             display = manager.createVirtualDisplay(DISPLAY_NAME, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
                 frames.getSurface(), android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY);
@@ -373,6 +432,8 @@ public final class BatchWatermark {
         if (frames != null) frames.close();
         display = null;
         frames = null;
+        if (frameThread != null) frameThread.quitSafely();
+        frameThread = null;
     }
 
     /**
@@ -381,32 +442,36 @@ public final class BatchWatermark {
      * bar chip count the finished photos.
      */
     private static void notifyProgress(Context context, int done) {
+        done += skippedRemoval;
+        int total = queue.size() + skippedRemoval;
         android.graphics.Bitmap none = android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888);
         post(context, notification(context)
             .setStyle(new android.app.Notification.ProgressStyle()
                 .setStyledByProgress(false)
                 .setProgressTrackerIcon(android.graphics.drawable.Icon.createWithBitmap(none))
-                .setProgressSegments(segments(done))
+                .setProgressSegments(segments(done, total))
                 .setProgress(done))
-            .setContentText("已完成 " + done + " 张，共 " + queue.size() + " 张")
-            .setShortCriticalText(done + "/" + queue.size())
+            .setContentText("已完成 " + done + " 张，共 " + total + " 张")
+            .setShortCriticalText(done + "/" + total)
             .setRequestPromotedOngoing(true)
             .setOngoing(true));
     }
 
     /** The finished photos in the gallery blue, the rest in the system's default track colour. */
-    private static List<android.app.Notification.ProgressStyle.Segment> segments(int done) {
+    private static List<android.app.Notification.ProgressStyle.Segment> segments(int done, int total) {
         List<android.app.Notification.ProgressStyle.Segment> segments = new ArrayList<>();
         if (done > 0) segments.add(new android.app.Notification.ProgressStyle.Segment(done).setColor(GALLERY_BLUE));
-        if (done < queue.size()) segments.add(new android.app.Notification.ProgressStyle.Segment(queue.size() - done));
+        if (done < total) segments.add(new android.app.Notification.ProgressStyle.Segment(total - done));
         return segments;
     }
 
     private static void notifyDone(Context context) {
-        int skipped = queue.size() - saved;
-        post(context, notification(context)
-            .setContentText(skipped == 0 ? "已完成 " + saved + " 张" : "已完成 " + saved + " 张，" + skipped + " 张未能保存")
-            .setAutoCancel(true));
+        int skipped = queue.size() - saved - unverified;
+        String message = "已保存 " + saved + " 张";
+        if (skippedRemoval > 0) message += "，跳过 " + skippedRemoval + " 张";
+        if (unverified > 0) message += "，" + unverified + " 张保存结果未确认";
+        if (skipped > 0) message += "，" + skipped + " 张未完成";
+        post(context, notification(context).setContentText(message).setAutoCancel(true));
     }
 
     private static android.app.Notification.Builder notification(Context context) {
@@ -436,20 +501,40 @@ public final class BatchWatermark {
 
     private static void hookEditor(ClassLoader classLoader) {
         Class<?> editor = XposedHelpers.findClass(EDITOR, classLoader);
+        XposedBridge.hookAllConstructors(Symbols.get().field("Editor.bus").getDeclaringClass(), new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (currentJob != null && currentJob.editing == null && current.get() != null)
+                    currentJob.editing = param.thisObject;
+            }
+        });
         XposedHelpers.findAndHookMethod(editor, "onCreate", android.os.Bundle.class, new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                Activity activity = (Activity) param.thisObject;
+                if (step(activity) >= 0) {
+                    current = new WeakReference<>(activity);
+                    currentJob = new PhotoJob();
+                }
+            }
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 Activity activity = (Activity) param.thisObject;
                 int step = step(activity);
                 if (step < 0) return;
-                current = new WeakReference<>(activity);
-                confirmed = false;
                 View decor = activity.getWindow().getDecorView();
                 decor.getViewTreeObserver().addOnPreDrawListener(() -> {
                     keepWatermarkOnly(activity);
+                    PhotoJob job = currentJob;
+                    if (job != null && job.phase == Phase.READY_TO_SAVE) {
+                        View save = activity.findViewById(id(activity, "photoeditor_action_confirm"));
+                        if (save != null && save.isEnabled() && save.isShown() && !job.saveQueued) {
+                            job.saveQueued = true;
+                            MAIN.post(() -> requestSave(activity, job));
+                        }
+                    }
                     return true;
                 });
                 if (interactive(step)) return;
-                MAIN.postDelayed(() -> giveUp(activity), SAVE_TIMEOUT_MS);
+                PhotoJob job = currentJob;
+                MAIN.postDelayed(() -> expirePreflight(activity, job), job, SAVE_TIMEOUT_MS);
             }
         });
         XposedHelpers.findAndHookMethod(editor, "onResume", new XC_MethodHook() {
@@ -460,18 +545,21 @@ public final class BatchWatermark {
                 watermarkOnly(activity, 0);
             }
         });
-        // 保存 and 无 may be pressed through their listeners without performClick; both paths are seen.
-        XposedHelpers.findAndHookMethod(View.class, "performClick", new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam param) {
-                observe((View) param.thisObject);
+        // A successful first edit is the user’s confirmation of the batch.
+        XposedHelpers.findAndHookMethod(Activity.class, "setResult", int.class, Intent.class, new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (param.thisObject != current.get() || currentJob == null || param.hasThrowable()) return;
+                Intent result = (Intent) param.args[1];
+                currentJob.resultUri = ((Integer) param.args[0] == Activity.RESULT_OK && result != null)
+                        ? result.getData() : null;
+                if (currentJob.resultUri != null) currentJob.phase = Phase.SAVE_REQUESTED;
             }
         });
-        XposedHelpers.findAndHookMethod(View.class, "setOnClickListener", View.OnClickListener.class, new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam param) {
-                View.OnClickListener listener = (View.OnClickListener) param.args[0];
-                View view = (View) param.thisObject;
-                if (listener == null || listener instanceof Observed || !watched(view)) return;
-                param.args[0] = new Observed(listener);
+        XposedHelpers.findAndHookMethod(Activity.class, "setResult", int.class, new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (param.thisObject == current.get() && currentJob != null && !param.hasThrowable()) {
+                    currentJob.resultUri = null; // A result without an output address is not a receipt.
+                }
             }
         });
         // After saving, the editor opens the photo page; from the hidden display it would bring the
@@ -486,61 +574,43 @@ public final class BatchWatermark {
                 param.setResult(null);
             }
         });
-        XposedHelpers.findAndHookMethod(Activity.class, "finish", new XC_MethodHook() {
+        // Keep one background activity and retire its fragment (including its ViewModelStore) per photo.
+        XposedHelpers.findAndHookMethod(editor, "finish", new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 Activity activity = (Activity) param.thisObject;
-                if (activity != current.get() || !editor.isInstance(activity)) return;
-                current = new WeakReference<>(null);
-                int step = step(activity);
-                if (step < 0) return;
-                if (interactive(step) && (!confirmed || (styleId == null && !noneChosen))) {
-                    Log.i(TAG, "batch left at the first photo, style " + styleId);
-                    running = false;
-                    return;
-                }
-                if (confirmed) saved++;
-                if (step + 1 < queue.size()) notifyProgress(activity, step + 1);
-                next(activity, step + 1);
+                int index = step(activity);
+                if (activity != current.get() || index <= 0 || index + 1 >= queue.size()) return;
+                param.setResult(null);
+                PhotoJob job = currentJob;
+                if (job == null) return;
+                currentJob = null;
+                MAIN.removeCallbacksAndMessages(job);
+                record(activity, job, index);
+                MAIN.post(() -> advance(activity, index + 1));
             }
         });
-    }
-
-    private static final class Observed implements View.OnClickListener {
-        final View.OnClickListener listener;
-
-        Observed(View.OnClickListener listener) {
-            this.listener = listener;
-        }
-
-        @Override public void onClick(View view) {
-            observe(view);
-            listener.onClick(view);
-        }
-    }
-
-    private static int confirmId;
-    private static int noneId;
-
-    private static boolean watched(View view) {
-        int id = view.getId();
-        if (id == View.NO_ID) return false;
-        if (confirmId == 0) {
-            Resources resources = view.getResources();
-            String pkg = view.getContext().getPackageName();
-            confirmId = resources.getIdentifier("photoeditor_action_confirm", "id", pkg);
-            noneId = resources.getIdentifier(NONE, "id", pkg);
-        }
-        return id == confirmId || id == noneId;
-    }
-
-    private static void observe(View view) {
-        Activity activity = current.get();
-        if (activity == null || view.getId() == View.NO_ID || activity(view.getContext()) != activity) return;
-        if (view.getId() == id(activity, "photoeditor_action_confirm")) confirmed = true;
-        if (view.getId() == id(activity, NONE) && interactive(step(activity))) {
-            noneChosen = true;
-            styleId = null;
-        }
+        XposedHelpers.findAndHookMethod(Activity.class, "onDestroy", new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                Activity activity = (Activity) param.thisObject;
+                if (activity != current.get() || !activity.isFinishing()) return;
+                PhotoJob job = currentJob;
+                current = new WeakReference<>(null);
+                currentJob = null;
+                int step = step(activity);
+                if (job != null) MAIN.removeCallbacksAndMessages(job);
+                if (step < 0 || job == null) return;
+                if (interactive(step) && (job.resultUri == null || (styleId == null && !noneChosen))) {
+                    Log.i(TAG, "batch left at the first photo, style " + styleId);
+                    running = false;
+                    queue.clear();
+                    releaseDisplay();
+                    return;
+                }
+                record(activity, job, step);
+                Context app = activity.getApplicationContext();
+                MAIN.post(() -> next(app, step + 1));
+            }
+        });
     }
 
     /** Editors whose watermark panel is open. */
@@ -558,10 +628,7 @@ public final class BatchWatermark {
         if (panel != null && panel.getVisibility() != wanted) panel.setVisibility(wanted);
     }
 
-    /**
-     * Opens the 水印 menu. The entry is hidden, so the tap goes to the view itself; it takes taps
-     * only once the editor is ready, so it is tapped until the panel's 无 item is laid out.
-     */
+    /** Select the watermark strategy once the gallery has populated the menu. */
     private static void watermarkOnly(Activity activity, int attempt) {
         if (activity != current.get() || activity.isFinishing()) return;
         View none = activity.findViewById(id(activity, NONE));
@@ -577,38 +644,138 @@ public final class BatchWatermark {
             return;
         }
         View menu = activity.findViewById(id(activity, WATERMARK_MENU));
-        if (menu != null && menu.getWidth() > 0 && attempt % 3 == 0) tap(menu);
-        MAIN.postDelayed(() -> watermarkOnly(activity, attempt + 1), 100);
-    }
-
-    /** A tap delivered to the view itself; a tap on a window of the hidden display has no input path. */
-    private static void tap(View view) {
-        long now = android.os.SystemClock.uptimeMillis();
-        float x = view.getWidth() / 2f;
-        float y = view.getHeight() / 2f;
-        android.view.MotionEvent down = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_DOWN, x, y, 0);
-        android.view.MotionEvent up = android.view.MotionEvent.obtain(now, now + 50, android.view.MotionEvent.ACTION_UP, x, y, 0);
-        view.dispatchTouchEvent(down);
-        view.dispatchTouchEvent(up);
-        down.recycle();
-        up.recycle();
-    }
-
-    private static void next(Activity from, int step) {
-        if (step < queue.size()) {
-            open(from, step);
-            return;
+        if (menu != null && menu.getWidth() > 0 && currentJob != null && currentJob.editing != null && attempt % 3 == 0) {
+            try {
+                send(currentJob, "MenuVM/SelectMenu", menu.getId());
+            } catch (Exception e) {
+                Log.e(TAG, "Cannot select watermark tool", e);
+                return;
+            }
         }
-        notifyDone(from.getApplicationContext());
+        MAIN.postDelayed(() -> watermarkOnly(activity, attempt + 1), currentJob, 100);
+    }
+
+    private static void send(PhotoJob job, String command, Object event) throws Exception {
+        Symbols symbols = Symbols.get();
+        Object bus = symbols.field("Editor.bus").get(job.editing);
+        symbols.method("Editor.send").invoke(null, bus, command, new Object[]{event});
+    }
+    private static void record(Activity activity, PhotoJob job, int index) {
+        if (job.phase == Phase.SAVE_REQUESTED || job.phase == Phase.SAVE_CALL_FAILED) {
+            if (confirmedOutput(activity.getApplicationContext(), queue.get(index), job.resultUri)) saved++;
+            else unverified++;
+        }
+        if (index + 1 < queue.size()) notifyProgress(activity, index + 1);
+    }
+
+    private static void advance(Activity activity, int index) {
+        try {
+            Object manager = XposedHelpers.callMethod(activity, "getSupportFragmentManager");
+            Object fragment = XposedHelpers.callMethod(manager, "findFragmentById", id(activity, "base_fragment_container"));
+            Object transaction = XposedHelpers.callMethod(manager, "beginTransaction");
+            XposedHelpers.callMethod(transaction, "remove", fragment);
+            XposedHelpers.callMethod(transaction, "commitNow");
+            PANEL.remove(activity);
+            activity.setIntent(new Intent(Intent.ACTION_EDIT).setDataAndType(queue.get(index), "image/*")
+                    .setClassName(activity.getPackageName(), EDITOR).putExtra(EXTRA_STEP, index));
+            PhotoJob job = new PhotoJob();
+            currentJob = job;
+            Object page = fragment.getClass().getDeclaredConstructor().newInstance();
+            XposedHelpers.callMethod(page, "setArguments", activity.getIntent().getExtras());
+            Object add = XposedHelpers.callMethod(manager, "beginTransaction");
+            XposedHelpers.callMethod(add, "add", id(activity, "base_fragment_container"), page, page.getClass().getName());
+            XposedHelpers.callMethod(add, "commitNow");
+            MAIN.postDelayed(() -> expirePreflight(activity, job), job, SAVE_TIMEOUT_MS);
+            watermarkOnly(activity, 0);
+        } catch (Throwable error) {
+            Log.e(TAG, "Cannot open next photo", error);
+            currentJob = null;
+            current = new WeakReference<>(null);
+            activity.finish();
+            complete(activity.getApplicationContext());
+        }
+    }
+
+    private static void next(Context app, int step) {
+        if (step >= queue.size()) {
+            complete(app);
+        } else if (noneChosen && step == 1) {
+            new Thread(() -> {
+                List<Uri> eligible = new ArrayList<>();
+                for (int i = step; i < queue.size(); i++) {
+                    try {
+                        Uri source = queue.get(i);
+                        if (removable(app, source)) eligible.add(source);
+                    } catch (Exception error) {
+                        Log.e(TAG, "Cannot read watermark", error);
+                    }
+                }
+                MAIN.post(() -> {
+                    skippedRemoval = queue.size() - step - eligible.size();
+                    queue.subList(step, queue.size()).clear();
+                    queue.addAll(eligible);
+                    if (eligible.isEmpty()) complete(app);
+                    else open(app, step);
+                });
+            }, "WatermarkQuery").start();
+        } else open(app, step);
+    }
+
+    private static void complete(Context app) {
+        notifyDone(app);
+        queue.clear();
         running = false;
         releaseDisplay();
     }
 
-    /** An editor that did not reach 保存 in time is closed unsaved; the chain goes on. */
-    private static void giveUp(Activity activity) {
-        if (activity == current.get() && !activity.isFinishing()) {
-            Log.i(TAG, "no save within " + SAVE_TIMEOUT_MS + " ms: " + activity.getIntent().getData());
-            activity.finish();
+    /** Deadline for finding and applying the edit, not for the host's save operation. */
+    private static void expirePreflight(Activity activity, PhotoJob job) {
+        if (current.get() != activity || currentJob != job || activity.isFinishing()
+                || job.phase == Phase.SAVE_REQUESTED || job.phase == Phase.SAVE_CALL_FAILED) return;
+        Log.i(TAG, "batch editor did not request save before the preflight deadline");
+        activity.finish();
+    }
+
+    /** Slow or unacknowledged saves stay in the same editor until the host actually finishes. */
+    private static void reportSaveWait(Activity activity, PhotoJob job) {
+        if (!active(activity, job, Phase.SAVE_REQUESTED)) return;
+        int index = step(activity);
+        if (index < 0) return;
+        post(activity, notification(activity)
+                .setContentText("第 " + (index + 1) + " / " + queue.size() + " 张保存结果未确认，等待相册完成")
+                .setOngoing(true));
+    }
+
+    private static Uri normalizedOutputUri(Uri uri) {
+        return uri.normalizeScheme().buildUpon().clearQuery().fragment(null).build();
+    }
+
+    /** Readability alone cannot prove that an existing file was replaced in place. */
+    private static boolean confirmedOutput(Context context, Uri source, Uri output) {
+        if (source == null || output == null || !"content".equals(source.getScheme())
+                || !"content".equals(output.getScheme())) return false;
+        if (normalizedOutputUri(source).equals(normalizedOutputUri(output))) return false;
+        try {
+            android.content.ContentResolver resolver = context.getContentResolver();
+            Uri canonicalSource = resolver.canonicalize(source);
+            Uri canonicalOutput = resolver.canonicalize(output);
+            boolean comparable = canonicalSource != null && canonicalOutput != null
+                    && java.util.Objects.equals(canonicalSource.getAuthority(), canonicalOutput.getAuthority());
+            if (comparable && normalizedOutputUri(canonicalSource).equals(normalizedOutputUri(canonicalOutput))) {
+                return false;
+            }
+            if ("media".equals(source.getAuthority()) && "media".equals(output.getAuthority())) {
+                // Same MediaStore row through a collection/volume alias is not new output either.
+                long fromId = android.content.ContentUris.parseId(source);
+                long toId = android.content.ContentUris.parseId(output);
+                if (fromId < 0 || toId < 0 || fromId == toId) return false;
+            } else if (!comparable) {
+                // No stable shared identity scheme for these providers: keep unconfirmed.
+                return false;
+            }
+            return readable(context, output);
+        } catch (RuntimeException noStableIdentity) {
+            return false;
         }
     }
 
@@ -619,90 +786,123 @@ public final class BatchWatermark {
     // --- style --------------------------------------------------------------------------------
 
     private static void hookStyle(Symbols symbols) {
-        Method applyStyle = symbols.method("MasterVM.applyStyle");
-        Method styleSource = symbols.method("StyleData.source");
-        Class<?> loaderClass = symbols.method("StyleLoader.resolve").getDeclaringClass();
-        XposedBridge.hookMethod(applyStyle, new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam param) {
+        Class<?> master = symbols.method("MasterVM.onImagePack").getDeclaringClass();
+        XposedBridge.hookAllConstructors(master, new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                PhotoJob job = currentJob;
+                if (job != null && param.args.length == 1 && param.args[0] == job.editing) job.master = param.thisObject;
+            }
+        });
+        XposedBridge.hookMethod(symbols.method("MasterVM.remove"), new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
                 Activity activity = current.get();
-                if (activity != null && interactive(step(activity))) {
+                if (!param.hasThrowable() && param.args[0] == null && activity != null
+                        && interactive(step(activity)) && currentJob != null && currentJob.master == param.thisObject) {
+                    noneChosen = true;
+                    styleId = null;
+                }
+            }
+        });
+        Method applyStyle = symbols.method("MasterVM.applyStyle");
+        Method selectStyle = symbols.method("MasterSection.selectStyle");
+        XposedBridge.hookAllConstructors(selectStyle.getDeclaringClass(), new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                PhotoJob job = currentJob;
+                if (job != null && current.get() != null) job.section = param.thisObject;
+            }
+        });
+        XposedBridge.hookMethod(applyStyle, new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                Activity activity = current.get();
+                PhotoJob job = currentJob;
+                if (activity == null || job == null || job.master != param.args[0]) return;
+                if (interactive(step(activity)) && !param.hasThrowable()) {
                     styleId = (String) param.args[1];
-                    chosenStyle = param.args[2];
-                    chosenOperator = param.args[3];
                     noneChosen = false;
+                }
+                // Only the selection callback completes this request. Image restore also calls applyStyle.
+                if (job.phase == Phase.APPLYING && !noneChosen && Integer.valueOf(34).equals(param.args[5])
+                        && styleId.equals(param.args[1])) {
+                    Throwable error = param.getThrowable();
+                    MAIN.post(() -> {
+                        if (!active(activity, job, Phase.APPLYING)) return;
+                        if (error != null) rejectStyle(activity, job, error);
+                        else onStyleCommandReturned(activity, job);
+                    });
                 }
             }
         });
         XposedBridge.hookMethod(symbols.method("MasterVM.onImagePack"), new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 Activity activity = current.get();
-                if (activity == null || !running) return;
-                int step = step(activity);
-                if (step < 0 || interactive(step)) return;
+                PhotoJob job = currentJob;
+                if (param.hasThrowable() || activity == null || job == null) return;
                 Object vm = param.thisObject;
-                try {
-                    if (!noneChosen) apply(vm, activity, applyStyle, styleSource, loaderClass);
-                    else clickNone(activity, System.currentTimeMillis());
-                } catch (Throwable error) {
-                    Log.e(TAG, "batch style failed", error);
-                }
-                MAIN.postDelayed(() -> pressSave(activity, System.currentTimeMillis()), 1200);
+                MAIN.post(() -> {
+                    if (!active(activity, job, Phase.CHOOSING) || job.master != vm) return;
+                    int index = step(activity);
+                    if (index < 0 || interactive(index)) return;
+                    job.phase = Phase.APPLYING;
+                    try {
+                        if (noneChosen) {
+                            symbols.method("MasterVM.remove").invoke(vm, new Object[]{null});
+                            onStyleCommandReturned(activity, job);
+                        } else {
+                            selectStyle.invoke(job.section, styleId, null);
+                        }
+                    } catch (Throwable error) {
+                        rejectStyle(activity, job, error);
+                    }
+                });
             }
         });
     }
 
-    /** The editor's own path for a photo that already has a style: load it by id, then apply. */
-    private static void apply(Object vm, Activity activity, Method applyStyle, Method styleSource, Class<?> loaderClass) throws Throwable {
-        applyStyle.setAccessible(true);
-        if (chosenStyle != null && chosenOperator != null) {
-            applyStyle.invoke(null, vm, styleId, chosenStyle, chosenOperator, null, 16);
-            return;
-        }
-        Object source = styleSource.invoke(null, styleId);
-        Constructor<?> constructor = loaderClass.getDeclaredConstructors()[0];
-        constructor.setAccessible(true);
-        Object loader = constructor.newInstance(activity.getApplicationContext());
-        Object pair = null;
-        for (Method method : loaderClass.getDeclaredMethods()) {
-            Class<?>[] types = method.getParameterTypes();
-            if (types.length == 3 && source != null && types[0].isInstance(source) && types[1] == boolean.class && types[2] == boolean.class
-                    && method.getReturnType().getName().equals("kotlin.Pair")) {
-                method.setAccessible(true);
-                pair = method.invoke(loader, source, false, true);
-                break;
-            }
-        }
-        if (pair == null) {
-            StringBuilder methods = new StringBuilder();
-            for (Method method : loaderClass.getDeclaredMethods()) methods.append(method).append("; ");
-            throw new IllegalStateException("style " + styleId + " did not load from " + source + " (" + (source == null ? null : source.getClass()) + "), loader " + methods);
-        }
-        Object style = XposedHelpers.callMethod(pair, "getFirst");
-        Object operator = XposedHelpers.callMethod(pair, "getSecond");
-        applyStyle.setAccessible(true);
-        applyStyle.invoke(null, vm, styleId, style, operator, null, 16);
+    private static boolean active(Activity activity, PhotoJob job, Phase phase) {
+        return activity == current.get() && job == currentJob && !activity.isFinishing()
+                && job.phase == phase;
     }
 
-    /** 无 is pressed once the watermark panel has laid it out. */
-    private static void clickNone(Activity activity, long since) {
-        if (activity != current.get() || activity.isFinishing()) return;
-        View none = activity.findViewById(id(activity, NONE));
-        if (none != null && none.getWidth() > 0) {
-            none.performClick();
-            return;
-        }
-        if (System.currentTimeMillis() - since < SAVE_TIMEOUT_MS) MAIN.postDelayed(() -> clickNone(activity, since), 200);
-        else Log.i(TAG, "no 无 item: " + activity.getIntent().getData());
+    private static void rejectStyle(Activity activity, PhotoJob job, Throwable error) {
+        if (!active(activity, job, Phase.APPLYING)) return;
+        Log.e(TAG, "batch style failed", error);
+        job.phase = Phase.FAILED;
+        MAIN.post(() -> { if (active(activity, job, Phase.FAILED)) activity.finish(); });
     }
 
-    /** 保存 becomes enabled once the editor holds a change; then it is pressed once. */
-    private static void pressSave(Activity activity, long since) {
-        if (activity != current.get() || activity.isFinishing() || confirmed) return;
+    /** Remove a watermark before attempting to save; a missing/failed command never starts saving. */
+    private static void onStyleCommandReturned(Activity activity, PhotoJob job) {
+        if (!active(activity, job, Phase.APPLYING)) return;
+        job.phase = Phase.READY_TO_SAVE;
+        job.saveQueued = true;
+        MAIN.post(() -> requestSave(activity, job));
+    }
+
+    /** Wait for the host's enabled control, without starting a second independent deadline. */
+    private static void requestSave(Activity activity, PhotoJob job) {
+        if (!active(activity, job, Phase.READY_TO_SAVE)) return;
+        job.saveQueued = false;
         View save = activity.findViewById(id(activity, "photoeditor_action_confirm"));
         if (save != null && save.isEnabled() && save.isShown()) {
-            save.performClick();
-            return;
+            try {
+                Object event = Symbols.get().cls("Operating.event").getConstructor(int.class)
+                        .newInstance(id(activity, "editor_id_text_action_save"));
+                job.phase = Phase.SAVE_REQUESTED;
+                MAIN.postDelayed(() -> reportSaveWait(activity, job), job, SAVE_TIMEOUT_MS);
+                send(job, "OperatingVM/Action", event);
+            } catch (Throwable error) {
+                Log.e(TAG, "host save command failed", error);
+                if (active(activity, job, Phase.SAVE_REQUESTED) && job.resultUri == null) {
+                    // The editor may have started asynchronous work before throwing. Do not close or retry.
+                    job.phase = Phase.SAVE_CALL_FAILED;
+                    post(activity, notification(activity).setContentText("保存调用失败，等待相册退出编辑")
+                            .setOngoing(true));
+                } else if (active(activity, job, Phase.READY_TO_SAVE)) {
+                    job.phase = Phase.APPLYING;
+                    rejectStyle(activity, job, error);
+                }
+                return;
+            }
         }
-        if (System.currentTimeMillis() - since < SAVE_TIMEOUT_MS) MAIN.postDelayed(() -> pressSave(activity, since), 300);
     }
 }

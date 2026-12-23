@@ -1,0 +1,10 @@
+{
+  "wm_time_yyyy_MM_dd_HH_mm": {
+    "default": "yyyy.MM.dd HH:mm",
+    "zh-rCN": "yyyy.MM.dd HH:mm"
+  },
+  "wm_leica_270_name": {
+    "zh-rCN": "徕卡9·无机型",
+    "default": "LEICA NINE (No Model)"
+  }
+}

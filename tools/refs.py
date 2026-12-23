@@ -25,4 +25,6 @@ M9_UPD = ROOT / "固件/Leica-M9/m9-1_216.upd"                # Leica M9 firmwar
 DCP_RENDER = ROOT / "研究/DCP显影"                          # dcp_render.py: DCP tag reader
 SOFT_LIGHT = ROOT / "实验/柔光替换"                           # physical HDF / black mist simulation and its GPU pyramid weights (pyramid_weights.json)
 ANYCAM = ROOT / "项目/支线/AnyCam"                           # AnyCam: reference of the Leica engines and the dual-DCP bridge (anycam/core/bridge.py)
+LEICA_SPECTRA = ROOT / "研究/逆向产物/leica_fotos_6.6.0/looks/cube/llog_spectra_65.CUBE"
+LEICA_LOOKS = ROOT / "研究/逆向产物/leica_fotos_6.5.0/looks"         # Leica Looks as 3D LUTs: cube/ (llog_pure_65, llog_cine_65, mono_*), llog_derived/ (研究/验证脚本/derive_llog_looks.py)
 FOTUFILM_ENGINE = ROOT / "实验/fotufilm色彩引擎"            # fotufilm colour engine (Python port of fotufilm-engine, Apache-2.0 / data CC BY-SA 4.0); bakes the film looks

@@ -43,7 +43,7 @@ internal class LookRecipes private constructor(
     private val codePrefix = "$codeTag:"
     private val codePattern = Regex("$codeTag:([A-Za-z0-9_-]+)")
 
-    private val style: MasterStyle get() = MasterStyles.byIndex(styleIndex)
+    private val style: MasterStyle get() = MasterStyles.byStoredId(styleIndex)
 
     /** The settings outside the style's own cards that belong to the engine's look: exposure, white point, vignette. */
     private fun extraKeys(): List<String> = listOf(
@@ -53,6 +53,7 @@ internal class LookRecipes private constructor(
         MasterAlign.wbTempKey(styleIndex),
         MasterAlign.wbTintKey(styleIndex),
         ModuleSettings.vignetteKey(styleIndex),
+        ModuleSettings.vignetteCompKey(styleIndex),
     )
 
     private fun allKeys(): List<String> =
@@ -80,20 +81,56 @@ internal class LookRecipes private constructor(
         return out
     }
 
-    /** Puts the engine into the recipe's state: everything the recipe does not name returns to its default. */
-    fun apply(store: SettingsStore, recipe: LookRecipe) {
+    val selectedKey = "recipe_selected_$styleIndex"
+    fun draftKey(key: String) = "recipe_draft_${styleIndex}_$key"
+    val keys by lazy { allKeys().toSet() }
+
+    fun selected(store: SettingsStore): String = store.preferences.getString(selectedKey, "").orEmpty()
+
+    // When no recipe is selected the live settings themselves are the draft.
+    fun detachIfEdited(store: SettingsStore, key: String, edit: android.content.SharedPreferences.Editor) {
+        if (key !in keys || selected(store).isEmpty()) return
+        edit.remove(selectedKey)
+        for (k in keys) edit.remove(draftKey(k))
+    }
+
+    fun apply(store: SettingsStore, recipe: LookRecipe?) = synchronized(store.preferences) {
+        val selected = selected(store)
+        val targetValues = recipe?.let(::resolve)
+        if (store.getInt(ModuleSettings.MASTER_LOOK) == styleIndex &&
+            selected == (recipe?.id ?: "") && (targetValues == null || targetValues.all { (key, value) -> store.getInt(key) == value }))
+            return@synchronized true
+        val edit = store.preferences.edit().putInt(ModuleSettings.MASTER_LOOK, styleIndex)
+        if (recipe == null) {
+            if (selected.isNotEmpty()) {
+                for (key in keys) {
+                    val draft = draftKey(key)
+                    edit.putInt(key, store.preferences.getInt(draft, ModuleSettings.defaultInt(key))).remove(draft)
+                }
+                edit.remove(selectedKey)
+            }
+        } else {
+            if (selected.isEmpty()) {
+                for (key in keys) edit.putInt(draftKey(key), store.getInt(key))
+            }
+            targetValues!!.forEach { (key, value) -> edit.putInt(key, value) }
+            edit.putString(selectedKey, recipe.id)
+        }
+        MasterLookCards.markEdited(edit)
+        edit.commit()
+    }
+
+    fun resolve(recipe: LookRecipe): Map<String, Int> {
         val choices = style.choices().associateBy { it.key }
-        for (key in allKeys()) {
+        return keys.associateWith { key ->
             val stored = recipe.values[key]
             val choice = choices[key]
-            val value = when {
-                stored == null -> ModuleSettings.defaultInt(key)
-                choice != null -> choice.ids.indexOf(stored).takeIf { it >= 0 } ?: ModuleSettings.defaultInt(key)
-                else -> stored.toIntOrNull() ?: ModuleSettings.defaultInt(key)
-            }
-            store.setInt(key, value)
+            when {
+                stored == null -> null
+                choice != null -> choice.ids.indexOf(stored).takeIf { it >= 0 }
+                else -> stored.toIntOrNull()
+            } ?: ModuleSettings.defaultInt(key)
         }
-        store.setInt(ModuleSettings.MASTER_LOOK, styleIndex)
     }
 
     /** A name for the current look: the first choice (the film, the simulation) and when it was saved. */
@@ -112,8 +149,17 @@ internal class LookRecipes private constructor(
         return if (others > 0) "${film.labels[index]} · 另调 $others 项" else film.labels[index]
     }
 
-    fun list(context: Context): List<LookRecipe> {
-        val text = prefs(context).getString(LIST, null) ?: return emptyList()
+    val sharedKey = "master_cards_$styleIndex"
+
+    fun publish(context: Context, store: SettingsStore) {
+        val text = prefs(context).getString(LIST, "[]")
+        if (store.preferences.getString(sharedKey, null) != text)
+            store.preferences.edit().putString(sharedKey, text).apply()
+    }
+
+    fun list(context: Context) = parse(prefs(context).getString(LIST, "[]")!!)
+
+    fun parse(text: String): List<LookRecipe> {
         return runCatching {
             val array = JSONArray(text)
             (0 until array.length()).map { i ->
@@ -141,7 +187,11 @@ internal class LookRecipes private constructor(
     }
 
     fun remove(context: Context, id: String) {
-        write(context, list(context).filter { it.id != id })
+        val store = SettingsStore(context)
+        synchronized(store.preferences) {
+            if (selected(store) == id) apply(store, null)
+            write(context, list(context).filter { it.id != id })
+        }
     }
 
     private fun write(context: Context, recipes: List<LookRecipe>) {
@@ -155,6 +205,7 @@ internal class LookRecipes private constructor(
             )
         }
         prefs(context).edit().putString(LIST, array.toString()).apply()
+        publish(context, SettingsStore(context))
     }
 
     private fun prefs(context: Context) = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
@@ -201,5 +252,13 @@ internal class LookRecipes private constructor(
             }
         }
         return LookRecipe(UUID.randomUUID().toString(), name, values)
+    }
+}
+
+class PublishLookRecipes : android.content.BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: android.content.Intent) {
+        val store = SettingsStore(context)
+        LookRecipes.FILM.publish(context, store)
+        LookRecipes.X100VI.publish(context, store)
     }
 }

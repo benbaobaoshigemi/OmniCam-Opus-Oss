@@ -46,26 +46,8 @@
           }
         },
         "prerequisiteResult": null,
-        "nextMode": "PREREQUISITES_TILT_SHIFT_MFNR",
-        "childMode": "ALGO_PRIVACY_BK_MFNR"
-      },
-      {
-        "mode": "PREREQUISITES_TILT_SHIFT_MFNR",
-        "condition": {
-          "and": {
-            "eq": [
-              "captureMode",
-              "APS_CAPMODE_REAR_NORMAL"
-            ],
-            "not_eq": [
-              "paramsHolder->tiltshift_open",
-              0
-            ]
-          }
-        },
-        "prerequisiteResult": null,
         "nextMode": "PREREQUISITES_MFNR_CHDR_NOLINT",
-        "childMode": "ALGO_MFNR"
+        "childMode": "ALGO_PRIVACY_BK_MFNR"
       },
       {
         "mode": "PREREQUISITES_MFNR_CHDR_NOLINT",
@@ -47831,16 +47813,6 @@
                 true
               ]
             },
-            "and4": {
-              "eq": [
-                "captureMode",
-                "APS_CAPMODE_FRONT_NORMAL"
-              ],
-              "eq1": [
-                "paramsHolder->retro_camera_mode",
-                true
-              ]
-            },
             "eq": [
               "captureMode",
               "APS_CAPMODE_MASTER"
@@ -48300,6 +48272,26 @@
             "plan": null
           }
         ],
+        "nextMode": "SINGLE_ALGO_COLOR_PALETTE"
+      },
+      {
+        "mode": "SINGLE_ALGO_COLOR_PALETTE",
+        "condition": {
+          "eq": [
+            "paramsHolder->palette_capture_enable",
+            true
+          ]
+        },
+        "singleAlgoResult": [
+          {
+            "defaultResult": {
+              "algoList": [
+                "APS_ALGO_COLOR_PALETTE"
+              ]
+            },
+            "plan": null
+          }
+        ],
         "nextMode": "SINGLE_ALGO_FACE_RECTIFY"
       },
       {
@@ -48617,10 +48609,15 @@
           {
             "defaultResult": {
               "algoList": [
-                "APS_ALGO_FACEBEAUTY"
+                "APS_ALGO_FACEBEAUTY",
+                "APS_ALGO_RSP"
               ]
             },
-            "plan": null
+            "plan": [
+              {
+                "planCondition": {}
+              }
+            ]
           }
         ],
         "nextMode": "SINGLE_ALGO_FACERESTORE"

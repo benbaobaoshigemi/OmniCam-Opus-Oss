@@ -121,6 +121,8 @@ def local_original(source: str, path: str) -> Path | None:
     rel = path.lstrip("/")
     candidates = {
         "pma110": [refs.STOCK_ODM / rel, refs.PULLED_LIBS / Path(rel).name],
+        # The previous ROM's libmsnativefilter.so, kept in the pulled libraries under its own name.
+        "pma110-1200": [refs.PULLED_LIBS / (Path(rel).stem + "-pma110.so")],
         # The workspace keeps the X10's /odm/etc/camera as x10_pmw110/camera and its libraries pulled by name.
         "pmw110": [refs.X10_ODM / rel.replace("odm/etc/", "", 1), refs.PULLED_LIBS / ("x10_" + Path(rel).name)],
         "rmx5200": [refs.RMX5200 / rel],

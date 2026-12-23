@@ -52,10 +52,25 @@ public final class LeicaEngine {
     private static final Pattern LOC_LIMIT_PATTERN = Pattern.compile("@locationLimit=([0-9.]+)");
     private static final Pattern LOC_LINES_PATTERN = Pattern.compile("@locationMaxLines=(\\d+)");
 
-    private static final Map<String, StyleConfig> CONFIG_CACHE = new ConcurrentHashMap<>();
+    private static final android.util.LruCache<String, StyleConfig> CONFIG_CACHE = new android.util.LruCache<>(32);
     private static final Map<String, Typeface> FONT_CACHE = new ConcurrentHashMap<>();
-    /** The Leica typeface (Leica Gothic), shared under the asset dir's fonts. */
-    private static final Map<String, Bitmap> BITMAP_CACHE = new ConcurrentHashMap<>();
+    private static final int BITMAP_BUDGET = 24 * 1024 * 1024;
+    // Keep only bounded references; an evicted bitmap may still be used by a renderer.
+    private record BitmapAsset(Bitmap image, int bytes) {}
+    private static final android.util.LruCache<String, BitmapAsset> BITMAP_CACHE =
+            new android.util.LruCache<>(BITMAP_BUDGET) {
+                @Override protected int sizeOf(String key, BitmapAsset value) { return value.bytes(); }
+            };
+
+    private static String resourceVersion(File file) {
+        try {
+            var attrs = Files.readAttributes(file.toPath(), java.nio.file.attribute.BasicFileAttributes.class);
+            return file.getAbsolutePath() + "|" + attrs.fileKey() + "|" + attrs.size()
+                    + "|" + attrs.lastModifiedTime() + "|" + attrs.creationTime();
+        } catch (java.io.IOException unavailable) {
+            return file.getAbsolutePath() + "|missing";
+        }
+    }
 
     private LeicaEngine() {}
 
@@ -467,12 +482,12 @@ public final class LeicaEngine {
 
     private static StyleConfig loadStyleConfig(int styleId, String assetDir) {
         String resolvedDir = (assetDir != null && !assetDir.isEmpty()) ? assetDir : CAMERA_ASSET_DIR;
-        String key = resolvedDir + "|" + styleId;
-        StyleConfig cached = CONFIG_CACHE.get(key);
-        if (cached != null) return cached;
-
         File styleDir = new File(new File(resolvedDir, "leica"), String.valueOf(styleId));
         File cfgFile = new File(styleDir, "config.json");
+        File i18nFile = new File(styleDir, "i18n.json");
+        String key = resourceVersion(cfgFile) + "\n" + resourceVersion(i18nFile);
+        StyleConfig cached = CONFIG_CACHE.get(key);
+        if (cached != null) return cached;
         if (!cfgFile.isFile()) {
             Log.e(TAG, "missing leica config: " + cfgFile.getAbsolutePath(), new IllegalStateException("missing config"));
             return null;
@@ -482,7 +497,6 @@ public final class LeicaEngine {
             JSONObject raw = new JSONObject(rawStr);
 
             Map<String, Map<String, String>> i18n = new HashMap<>();
-            File i18nFile = new File(styleDir, "i18n.json");
             if (i18nFile.isFile()) {
                 JSONObject i18nJson = new JSONObject(
                         new String(Files.readAllBytes(i18nFile.toPath()), StandardCharsets.UTF_8));
@@ -545,7 +559,7 @@ public final class LeicaEngine {
             }
 
             StyleConfig cfg = new StyleConfig(styleDir, raw, i18n, bgs, groups);
-            CONFIG_CACHE.putIfAbsent(key, cfg);
+            if (key.equals(resourceVersion(cfgFile) + "\n" + resourceVersion(i18nFile))) CONFIG_CACHE.put(key, cfg);
             return cfg;
         } catch (Throwable error) {
             Log.e(TAG, "failed loading style " + styleId, error);
@@ -1043,7 +1057,8 @@ public final class LeicaEngine {
      */
     private static JSONArray withLeicaWordmark(JSONObject nd, String nid, StyleConfig cfg, BgPalette bgPalette) {
         JSONArray children = nd.optJSONArray("childViews");
-        if (children == null || !"brand_layout".equals(nid)) return children;
+        // An emptied brand row (a copy that drops the model and the wordmark) stays empty.
+        if (children == null || children.length() == 0 || !"brand_layout".equals(nid)) return children;
         for (int i = 0; i < children.length(); i++) {
             JSONObject child = children.optJSONObject(i);
             if (child != null && "leica".equals(child.optString("id"))) return children;
@@ -1839,23 +1854,28 @@ public final class LeicaEngine {
     }
 
     private static Bitmap loadBitmap(File file) {
-        String key = file.getAbsolutePath();
-        Bitmap cached = BITMAP_CACHE.get(key);
-        if (cached != null && !cached.isRecycled()) return cached;
+        String key = resourceVersion(file);
+        BitmapAsset cached = BITMAP_CACHE.get(key);
+        if (cached != null && !cached.image().isRecycled()) return cached.image();
         try {
             BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-            Bitmap bmp = BitmapFactory.decodeFile(key, opts);
-            if (bmp != null) {
-                Bitmap prev = BITMAP_CACHE.putIfAbsent(key, bmp);
-                if (prev != null && !prev.isRecycled()) {
-                    bmp.recycle();
-                    return prev;
+            Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
+            if (bmp == null) return null;
+            synchronized (BITMAP_CACHE) {
+                BitmapAsset existing = BITMAP_CACHE.get(key);
+                if (existing != null && !existing.image().isRecycled()) {
+                    bmp.recycle(); // Only this private duplicate, never a shared cached bitmap.
+                    return existing.image();
+                }
+                int bytes = Math.max(1, bmp.getAllocationByteCount());
+                if (bytes <= BITMAP_BUDGET && key.equals(resourceVersion(file))) {
+                    BITMAP_CACHE.put(key, new BitmapAsset(bmp, bytes));
                 }
                 return bmp;
             }
         } catch (Throwable error) {
-            Log.e(TAG, "bitmap load failed: " + key, error);
+            Log.e(TAG, "bitmap load failed: " + file.getAbsolutePath(), error);
         }
         return null;
     }

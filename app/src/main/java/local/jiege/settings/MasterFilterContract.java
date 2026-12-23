@@ -4,7 +4,7 @@ package local.jiege.settings;
  * Interface between the settings app and the camera (MasterFilterSync). The configuration and the
  * imported LUTs are files in the module's LSPosed preferences directory (MasterFilterStore), read
  * by the camera directly. The camera's master list comes back with the camera's state
- * (DiagnosticsContract.KEY_MASTER_STOCK). The provider (MasterFilterProvider; only the camera and
+ * (DiagnosticsContract.KEY_MASTER_STOCK). The provider (MasterFilterConfigurationProvider; only the camera and
  * the module may use it) serves:
  *
  *   call(METHOD_CONFIG) -> Bundle { KEY_TEXT: MasterConfig text } (diagnostics)
@@ -16,6 +16,8 @@ package local.jiege.settings;
  */
 public final class MasterFilterContract {
     public static final String AUTHORITY = "local.jiege.camera.masterfilters";
+    public static final String METHOD_CARDS = "masterLookCards";
+    public static final String REVISION = "master_cards_revision";
     public static final String METHOD_CONFIG = "config";
     public static final String KEY_TEXT = "text";
     public static final String CAMERA_PACKAGE = "com.oplus.camera";

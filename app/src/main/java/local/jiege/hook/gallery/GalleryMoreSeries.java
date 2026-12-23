@@ -262,12 +262,12 @@ public final class GalleryMoreSeries {
                         boolean bgEdit = LeicaStyles.supportsBgEdit(styleId);
                         boolean compEmpty = LeicaStyles.supportedCompositePositions(styleId).isEmpty();
                         if (!overlay) {
-                            setViewVisibility(root, context, "btn_picture", View.GONE);
+                            setOwnVisibility(root, context, "btn_picture", View.GONE);
                             if (!bgEdit) {
-                                setViewVisibility(root, context, "btn_background_color", View.GONE);
+                                setOwnVisibility(root, context, "btn_background_color", View.GONE);
                             }
                         } else if (compEmpty) {
-                            setViewVisibility(root, context, "btn_composition_edit", View.GONE);
+                            setOwnVisibility(root, context, "btn_composition_edit", View.GONE);
                         }
                         Log.i(TAG, "setup after style=" + styleId + " overlay=" + overlay + " bgEdit=" + bgEdit + " compEmpty=" + compEmpty);
                     } else {
@@ -315,6 +315,13 @@ public final class GalleryMoreSeries {
             }
         }
         return null;
+    }
+
+    /** Only the named view; the buttons' shared bar (its parent) stays as the stock layout set it. */
+    private static void setOwnVisibility(View root, Context context, String idName, int visibility) {
+        int id = context.getResources().getIdentifier(idName, "id", context.getPackageName());
+        View view = id != 0 ? root.getRootView().findViewById(id) : null;
+        if (view != null) view.setVisibility(visibility);
     }
 
     private static void setViewVisibility(View root, Context context, String idName, int visibility) {
@@ -372,14 +379,6 @@ public final class GalleryMoreSeries {
         XposedBridge.hookAllMethods(companion, "isSupportLogoEdit", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 if (ours(param.args[0])) param.setResult(Boolean.FALSE);
-            }
-        });
-        XposedBridge.hookAllMethods(companion, "isPersonalizeFrame", new XC_MethodHook() {
-            @Override protected void afterHookedMethod(MethodHookParam param) {
-                Object id = param.args[0];
-                SeriesDef s = seriesOf(id);
-                if (s == null) return;
-                param.setResult(s.isLeica && !LeicaStyles.isOverlayStyle((String) id));
             }
         });
         XC_MethodHook list = new XC_MethodHook() {

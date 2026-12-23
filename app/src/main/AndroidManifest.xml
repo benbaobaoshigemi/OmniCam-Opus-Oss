@@ -16,6 +16,11 @@
         <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
         <meta-data android:name="xposedsharedprefs" android:value="true" />
 
+        <receiver android:name="local.jiege.ui.PublishLookRecipes" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <activity
             android:name="local.jiege.ui.SecondarySettingsActivity"
             android:exported="false" />
@@ -30,7 +35,7 @@
         </activity>
         <!-- Master filter configuration and imported LUTs for the camera (MasterFilterContract). -->
         <provider
-            android:name="local.jiege.ui.MasterFilterProvider"
+            android:name="local.jiege.ui.MasterFilterConfigurationProvider"
             android:authorities="local.jiege.camera.masterfilters"
             android:exported="true" />
     </application>

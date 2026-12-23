@@ -31,7 +31,7 @@ public final class MasterLutSlots {
     private MasterLutSlots() {}
 
     private static native void nativeSetParams(int[] values);
-    private static native void nativePreviewBegin(boolean master);
+    private static native void nativePreviewBegin(boolean master, boolean plain, long uploadId);
     private static native void nativePreviewEnd(float[] table, int size);
 
     public static void installCamera(ClassLoader classLoader) {
@@ -46,7 +46,9 @@ public final class MasterLutSlots {
         Log.guard(TAG, "preview table", () -> XposedBridge.hookAllMethods(XposedHelpers.findClass(COMBINER, classLoader), "process",
             new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    nativePreviewBegin(FilterScope.MASTER_MODE.equals(previewMode));
+                    long uploadId = local.jiege.hook.mastercolor.MasterColor.previewCombineUploadId();
+                    param.setObjectExtra("master.preview.combine", uploadId >= 0);
+                    nativePreviewBegin(uploadId >= 0, uploadId > 0, Math.max(0, uploadId));
                 }
 
                 @Override protected void afterHookedMethod(MethodHookParam param) {
@@ -54,6 +56,8 @@ public final class MasterLutSlots {
                     for (Object arg : param.args) if (arg instanceof int[]) size = (int[]) arg;
                     Object table = param.getResult();
                     nativePreviewEnd(table instanceof float[] ? (float[]) table : null, size != null && size.length > 0 ? size[0] : 0);
+                    if (table instanceof float[] && Boolean.TRUE.equals(param.getObjectExtra("master.preview.combine")))
+                        local.jiege.hook.mastercolor.StripTables.process(param.args);
                 }
             }));
     }

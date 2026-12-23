@@ -19,6 +19,8 @@ public final class CameraFilterPresets {
 
     private CameraFilterPresets() {}
 
+    public static Object manager() { return manager.get(); }
+
     public static int visibleCount() { return visibleCount; }
 
     public static void visibleCount(int count) { visibleCount = count; }

@@ -48540,6 +48540,26 @@
             "plan": null
           }
         ],
+        "nextMode": "SINGLE_ALGO_COLOR_PALETTE"
+      },
+      {
+        "mode": "SINGLE_ALGO_COLOR_PALETTE",
+        "condition": {
+          "eq": [
+            "paramsHolder->palette_capture_enable",
+            true
+          ]
+        },
+        "singleAlgoResult": [
+          {
+            "defaultResult": {
+              "algoList": [
+                "APS_ALGO_COLOR_PALETTE"
+              ]
+            },
+            "plan": null
+          }
+        ],
         "nextMode": "SINGLE_ALGO_FACE_RECTIFY"
       },
       {
@@ -48857,10 +48877,15 @@
           {
             "defaultResult": {
               "algoList": [
-                "APS_ALGO_FACEBEAUTY"
+                "APS_ALGO_FACEBEAUTY",
+                "APS_ALGO_RSP"
               ]
             },
-            "plan": null
+            "plan": [
+              {
+                "planCondition": {}
+              }
+            ]
           }
         ],
         "nextMode": "SINGLE_ALGO_FACERESTORE"

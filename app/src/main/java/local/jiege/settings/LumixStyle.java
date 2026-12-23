@@ -13,7 +13,7 @@ final class LumixStyle extends MasterStyle {
     private static final Choice STYLE = new Choice("照片风格", "master_look_lumix", LUMIX_IDS, LUMIX_LABELS, null, ALWAYS);
 
     LumixStyle() {
-        super(2, "Lumix", "松下 S9 照片风格");
+        super(MasterStyles.STYLE_LUMIX, "Lumix", "松下 S9 照片风格");
     }
 
     @Override public Choice[] choices() {

@@ -6,7 +6,7 @@ final class StockStyle extends MasterStyle {
         new String[] {"Find X9 Ultra", "Find X8 Ultra", "Find X7 Ultra"}, null, ALWAYS);
 
     StockStyle() {
-        super(0, "OPPO", "原厂大师模式色彩");
+        super(MasterStyles.STYLE_OPPO, "OPPO", "原厂大师模式色彩");
     }
 
     @Override public Choice[] choices() {

@@ -46,7 +46,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -55,15 +57,20 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
+#include "adobe_shader.h"
 #include "cl_api.h"
 #include "hncs_grain.h"
 #include "x100vi_grain.h"
 #include "master_core.h"
+#include "master_filter_lut.h"
 #include "native_hooks.h"
 #include "soft_light_curve.h"
+#include "master_preview_grade.h"
+#include "meishe_lookup_routes.h"
 #include "soft_light_weights.h"
 
 namespace {
@@ -78,13 +85,37 @@ constexpr float kSourceGain = 2.6f;   // HDF: true light of a clipped source ove
 
 std::atomic<float> gFocalMm{0.0f};  // 0 until the zoom bar reports
 std::atomic<bool> gMasterMode{false};  // the camera is in 大师模式; every other mode keeps the stock path
-std::atomic<bool> gNoLocalContrast{false};  // setting: captures with a replaced soft light skip the fusion
-std::atomic<bool> gCaptureSoft{false};  // the capture HDRTransform is working on carries a replaced soft light
+std::atomic<bool> gNoLocalContrast{false};  // setting: captures with a replaced soft light skip HDRTransform fusion
 std::atomic<int> gLevels{0};  // replaced levels, bit = ProMist type; a clear bit leaves the stock soft light
 // The replaced soft light the preview shows (from its Meishe render) and the one latched for the capture at the shutter.
 // The filter of the capture being processed: the preview's soft light when the shutter was pressed.
 std::atomic<const SoftFilter *> gPreviewFilter{nullptr};
-std::atomic<const SoftFilter *> gCaptureFilter{nullptr};
+struct SoftLightShutter {
+    const SoftFilter *filter = nullptr;
+    bool skipLocalContrast = false;
+};
+// A capture request uses the same Android boot clock as the native shot timestamp. Do not
+// borrow another frame's mutable preview settings if its request association is unavailable.
+constexpr int64_t kShutterHistoryNs = 2'000'000'000;
+std::mutex softLightCaptureMutex;
+std::map<int64_t, SoftLightShutter> softLightShutters;
+struct SoftLightFrame {
+    int64_t shot, timestamp;
+    SoftLightShutter settings;
+    bool submitted = false, complete = false;
+};
+std::vector<SoftLightFrame> softLightFrames;
+SoftLightFrame &captureSoftLightFrameLocked(int64_t shot, int64_t timestamp) {
+    for (auto &record : softLightFrames)
+        if (record.shot == shot && record.timestamp == timestamp) return record;
+    if (softLightFrames.size() >= 96) softLightFrames.erase(softLightFrames.begin());
+    SoftLightShutter settings;
+    auto it = softLightShutters.upper_bound(shot);
+    if (it != softLightShutters.begin() && shot - std::prev(it)->first <= kShutterHistoryNs)
+        settings = std::prev(it)->second;
+    softLightFrames.push_back({shot, timestamp, settings});
+    return softLightFrames.back();
+}
 // The camera's own soft light choice (FilterPresenter): the Meishe effect stops being called when it is turned off, so
 // gPreviewFilter alone would keep the last soft light.
 std::atomic<bool> gStockOn{false};
@@ -100,6 +131,142 @@ bool inGallery() {
         return std::strstr(cmd, "gallery") != nullptr;
     }();
     return gallery;
+}
+
+std::atomic<int> previewKelvin{0}, captureKelvin{0};
+thread_local bool gDirectLut = false;
+thread_local bool gAdobePair = false;
+thread_local int gPlainSplitFamily = 0;
+thread_local const MasterQuickSplit *gMasterQuickSplit = nullptr;
+
+// MsConvertEffectParam reads the LUT path (libc++ string at +8) and the
+// first four floats of CMsRenderEffect. Keep the camera's single preset id
+// intact outside the render call, including when a tile reuses the effect.
+// Also flags master-engine split filters (mc_*) so FillCommonUboData bypasses
+// Meishe's HDR BT.2446-A / HLG wrapper (lutType=0 + identity toneMap params).
+class AdobeFilterPair {
+    std::string *path = nullptr;
+    std::string saved;
+    void *effect;
+    float original[4];
+    bool prevDirectLut = false;
+    bool prevAdobe = gAdobePair;
+public:
+    AdobeFilterPair(void *fx, const void *param, bool capture) : effect(fx), prevDirectLut(gDirectLut) {
+        if (!fx || !param) return;
+        auto &name = *reinterpret_cast<std::string *>(static_cast<uint8_t *>(const_cast<void *>(param)) + 8);
+        if (name.find("/mc_") != std::string::npos || name.compare(0, 3, "mc_") == 0) {
+            gDirectLut = true;
+        }
+        const auto pos = name.rfind(mastercolor::adobeFilterPrefix);
+        if (pos == std::string::npos || name.find(',') != std::string::npos) return;
+        int t = capture ? captureKelvin.load() : previewKelvin.load();
+        if (!t) t = previewKelvin.load();
+        const int lo = t < mastercolor::middleAnchor ? mastercolor::warmAnchor : mastercolor::middleAnchor;
+        const int hi = t < mastercolor::middleAnchor ? mastercolor::middleAnchor : mastercolor::coolAnchor;
+        const std::string prefix = name.substr(0, pos);
+        const std::string id = name.substr(pos);
+        auto file = [&](int k) { return prefix + mastercolor::filterFile(id, k); };
+        saved = file(lo) + "," + file(hi);
+        gAdobePair = true;
+        path = &name;
+        saved.swap(name);
+        // Native factor = (T-lo)/(hi-lo) * multiplier. hi/T gives Adobe's 1/T interpolation.
+        const float values[] = {float(t), float(lo), float(hi), float(hi) / std::max(t, 1)};
+        std::memcpy(original, effect, sizeof original);
+        std::memcpy(effect, values, sizeof values);
+        static thread_local std::string last;
+        if (capture && last != name) {
+            last = name;
+            __android_log_print(ANDROID_LOG_INFO, "MasterColor", "Adobe %s %dK %s", capture ? "capture" : "preview", t, name.c_str());
+        }
+    }
+    bool active() const { return path != nullptr; }
+    ~AdobeFilterPair() {
+        gAdobePair = prevAdobe;
+        gDirectLut = prevDirectLut;
+        if (!path) return;
+        saved.swap(*path);
+        std::memcpy(effect, original, sizeof original);
+    }
+};
+
+using FillCommonUboFn = void (*)(void *, void *, void *, void *, int, bool, const void *, const void *, bool, void *);
+using FillYuvGpsUniformsFn = void (*)(void *, void *, void *, void *, void *, int, bool, const void *, void *, const void *);
+using SetUniformFloatFn = void (*)(void *, int, float);
+using SetUniformIntFn = void (*)(void *, int, int);
+
+FillCommonUboFn origFillCommonUbo = nullptr;
+FillCommonUboFn origFillCommonUboTiled = nullptr;
+FillYuvGpsUniformsFn origFillYuvGpsUniforms = nullptr;
+SetUniformFloatFn setUniformFloat = nullptr;
+SetUniformIntFn setUniformInt = nullptr;
+
+// In libmsnativefilter's HDR shader, lutType=0 runs toneMapFwd/Bwd with factor 1.3796563148498535 * exposure.
+// Setting exposure = 1 / 1.3796563148498535 and gamma = 1.0 makes both exact identity on [0, 1].
+constexpr float kDirectLutExposure = 0.7248181700706482f;
+constexpr float kDirectLutGamma = 1.0f;
+
+void patchDirectLutUbo(void *writer, uint32_t startOffset, bool tiled) {
+    if (!writer) return;
+    auto *w = static_cast<uint8_t *>(writer);
+    uint8_t *data = nullptr;
+    uint32_t baseOffset = 0, endOffset = 0;
+    std::memcpy(&data, w + 0x00, sizeof data);
+    std::memcpy(&baseOffset, w + 0x10, sizeof baseOffset);
+    std::memcpy(&endOffset, w + 0x14, sizeof endOffset);
+    const uint32_t base = (startOffset + 3u) & ~3u;
+    if (!data || base < baseOffset || endOffset < base + 0x30) return;
+    uint8_t *p = data + (base - baseOffset);
+    const int32_t lutType = gAdobePair ? adobe_shader::kLinearPair : 0;
+    std::memcpy(p + 0x08, &kDirectLutExposure, sizeof kDirectLutExposure);
+    std::memcpy(p + 0x0c, &kDirectLutGamma, sizeof kDirectLutGamma);
+    std::memcpy(p + 0x1c, &lutType, sizeof lutType);
+    std::memcpy(p + 0x2c, &lutType, sizeof lutType);
+    static std::atomic<bool> logged[2]{{false}, {false}};
+    if (!logged[tiled ? 1 : 0].exchange(true)) {
+        __android_log_print(ANDROID_LOG_INFO, "MasterColor", "direct LUT UBO active (%s, base=%u, off=%u)",
+                            tiled ? "tiled" : "plain", base, baseOffset);
+    }
+}
+
+void hookFillCommonUbo(void *self, void *lut1, void *lut2, void *noise, int a4, bool a5,
+                       const void *paramSet, const void *size, bool a8, void *writer) {
+    uint32_t startOffset = 0;
+    const bool active = gDirectLut && lut1 && writer;
+    if (active) std::memcpy(&startOffset, static_cast<const uint8_t *>(writer) + 0x14, sizeof startOffset);
+    origFillCommonUbo(self, lut1, lut2, noise, a4, a5, paramSet, size, a8, writer);
+    if (active) patchDirectLutUbo(writer, startOffset, false);
+}
+
+void hookFillCommonUboTiled(void *self, void *lut1, void *lut2, void *noise, int a4, bool a5,
+                            const void *paramSet, const void *size, bool a8, void *writer) {
+    uint32_t startOffset = 0;
+    const bool active = gDirectLut && lut1 && writer;
+    if (active) std::memcpy(&startOffset, static_cast<const uint8_t *>(writer) + 0x14, sizeof startOffset);
+    origFillCommonUboTiled(self, lut1, lut2, noise, a4, a5, paramSet, size, a8, writer);
+    if (active) patchDirectLutUbo(writer, startOffset, true);
+}
+
+void hookFillYuvGpsUniforms(void *self, void *program, void *lut1, void *lut2, void *noise,
+                            int a5, bool a6, const void *pipelineKey, void *paramSet, const void *size) {
+    origFillYuvGpsUniforms(self, program, lut1, lut2, noise, a5, a6, pipelineKey, paramSet, size);
+    if (!gDirectLut || !lut1 || !program || !setUniformFloat || !setUniformInt) return;
+    auto *s = static_cast<const uint8_t *>(self);
+    int32_t locExp = -1, locGamma = -1, locType1 = -1, locType2 = -1;
+    std::memcpy(&locExp, s + 0x2ac, sizeof locExp);
+    std::memcpy(&locGamma, s + 0x2b0, sizeof locGamma);
+    std::memcpy(&locType1, s + 0x2c0, sizeof locType1);
+    std::memcpy(&locType2, s + 0x2d0, sizeof locType2);
+    setUniformFloat(program, locExp, kDirectLutExposure);
+    setUniformFloat(program, locGamma, kDirectLutGamma);
+    setUniformInt(program, locType1, gAdobePair ? adobe_shader::kLinearPair : 0);
+    if (lut2) setUniformInt(program, locType2, 0);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        __android_log_print(ANDROID_LOG_INFO, "MasterColor", "direct LUT GL uniforms active (exp=%d gamma=%d t1=%d t2=%d)",
+                            locExp, locGamma, locType1, locType2);
+    }
 }
 
 // SMsEffectParam: the ProMist switch and type.
@@ -1403,6 +1570,8 @@ bool withPrivateGlContext(Fn &&fn) {
     return fn();
 }
 
+
+
 bool scatterYuvGpu(const YuvPlanes &f, const SoftFilter &filter, Transfer tr) {
     char cpuOnly[PROP_VALUE_MAX] = {};
     if (__system_property_get("debug.muse.softlight_cpu", cpuOnly) > 0 && cpuOnly[0] == '1') return false;
@@ -1674,18 +1843,16 @@ struct Float4 { float x, y, z, w; };
 
 void softLightCaptureProProc(void *engine, const CaptureKernelArgs &builder, const size_t *offset) {
     using namespace clapi;
-    static std::mutex mutex;
-    static void *lastDst = nullptr;
     static std::map<void *, std::unique_ptr<ProProcProgram>> programs;
     const Arg *args = builder.begin;
-    if (builder.end - builder.begin != 43 || !gMasterMode.load()) return;
-    const SoftFilter *filter = gCaptureFilter.load();
-    if (!filter) return;
-    void *dst = scalar<void *>(args[28]);
-    const int firstRow = int(offset ? offset[1] : 0) + scalar<int>(args[29]);
-    std::lock_guard<std::mutex> lock(mutex);
-    if (dst == lastDst && firstRow != 0) return;
-    lastDst = dst;
+    if (builder.end - builder.begin != 43) return;
+    const auto capture = masterColorProProcCapture();
+    if (!capture || capture->shotId <= 0 || capture->timestamp <= 0) return;
+    // Full raw processing owns the linear source. One submitted mutating pass per exact frame.
+    std::lock_guard<std::mutex> lock(softLightCaptureMutex);
+    auto &record = captureSoftLightFrameLocked(capture->shotId, capture->timestamp);
+    const SoftFilter *filter = record.settings.filter;
+    if (!filter || record.submitted) return;
     const auto start = std::chrono::steady_clock::now();
 
     Api api(engine);
@@ -1771,9 +1938,13 @@ void softLightCaptureProProc(void *engine, const CaptureKernelArgs &builder, con
         std::array<float, 9> m{};
         ok = clOk(api.read(queue, scalar<void *>(args[17]), 1, 0, sizeof(m), m.data(), 0, nullptr, nullptr), "soft light CCM");
         const Float4 m0{m[0], m[1], m[2], 0}, m1{m[3], m[4], m[5], 0}, m2{m[6], m[7], m[8], 0};
-        ok = ok && (KernelArgs{api, program->fin} << src << stride << w << h << inv << clip << gains << levels[0].mem << levels[0].w << levels[0].h
-                                            << gateCopy << gate.w << gate.h << core << trans << shoulderAt << source << m0 << m1 << m2).ok &&
-             run(program->fin, w, h, "soft light final") && clOk(api.finish(queue), "soft light finish");
+        const bool ready = ok && (KernelArgs{api, program->fin} << src << stride << w << h << inv << clip << gains
+                 << levels[0].mem << levels[0].w << levels[0].h << gateCopy << gate.w << gate.h
+                 << core << trans << shoulderAt << source << m0 << m1 << m2).ok;
+        record.submitted = ready && run(program->fin, w, h, "soft light final");
+        // Upon uncertain completion, never submit a second mutation of this same linear source.
+        ok = record.submitted && clOk(api.finish(queue), "soft light finish");
+        record.complete = ok;
     }
     if (gateCopy) api.releaseMem(gateCopy);
     release();
@@ -1787,14 +1958,34 @@ namespace {
 
 // ---- hooks -----------------------------------------------------------------------------------
 
-// SMsGPUTextureInfo: texture id, width, height, -, format, primaries, transfer (2 = HLG), -.
+// SMsGPUTextureInfo, as normalized by MsDoRenderHDRTexture: +14 format, +18 primaries, +1c transfer.
 struct GpuTextureInfo {
-    uint32_t texture, width, height, reserved, format, primaries, transfer, extra;
+    uint32_t texture, width, height, reserved0, reserved1, format, primaries, transfer;
 };
+static_assert(offsetof(GpuTextureInfo, format) == 0x14 && offsetof(GpuTextureInfo, transfer) == 0x1c);
 // SMsHardwareBufferInfo: buffer, primaries, transfer (2 = HLG), YUV matrix, YUV range.
 struct HardwareBufferInfo {
     AHardwareBuffer *buffer;
     int32_t primaries, transfer, matrix, range;
+};
+
+// Meishe wraps the whole compound effect in HLG/P3 -> sRGB -> HLG/P3.
+// The Adobe input is a scene coordinate and the LUT already returns HLG.
+// Request an unconverted lookup on local descriptors only. Keep the actual
+// texture format, YUV matrix, range and the camera's output metadata intact.
+template<class Info>
+struct AdobeLookup {
+    Info input, output;
+    template<class Output>
+    void bind(const AdobeFilterPair &pair, const Info *&in, unsigned n, Output *&out) {
+        if (!pair.active() || !in || !out || n != 1) return;
+        input = *in;
+        output = *out;
+        input.primaries = output.primaries = 0;
+        input.transfer = output.transfer = 0;
+        in = &input;
+        out = &output;
+    }
 };
 
 bool transferOf(uint32_t transfer, Transfer &out) {
@@ -1803,45 +1994,170 @@ bool transferOf(uint32_t transfer, Transfer &out) {
     return false;  // PQ: left to the stock soft light
 }
 
+
+enum class PlainPreviewCall { None, HdrTexture, Position };
+struct PlainPreviewUboScope;
+thread_local const PlainPreviewUboScope *plainPreviewUboScope = nullptr;
+
+struct PlainPreviewUboScope {
+    PlainPreviewCall call = PlainPreviewCall::None;
+    const std::string *path = nullptr;
+    mutable bool addressed = false;
+    std::shared_ptr<const AppliedMasterPreview> applied;
+    const PlainPreviewUboScope *previous = plainPreviewUboScope;
+
+    PlainPreviewUboScope(PlainPreviewCall target, const void *param, bool eligible) {
+        if (eligible && param && !inGallery()) {
+            const auto &candidate = *reinterpret_cast<const std::string *>(static_cast<const uint8_t *>(param) + 8);
+            applied = appliedMasterPreview();
+            if (applied && meishe_lookup::previewFilterMatches(candidate, applied->look)) {
+                call = target;
+                path = &candidate;
+            }
+        }
+        plainPreviewUboScope = this;
+    }
+    ~PlainPreviewUboScope() { plainPreviewUboScope = previous; }
+};
+
+struct NativeLatin1 {
+    int size;
+    const char *data;
+};
+using NvStringEquals = bool (*)(const void *, NativeLatin1);
+NvStringEquals nvStringEquals = nullptr;
+
+using GraphicsUboFn = void (*)(void *, void *, void *, void *, int, bool, void *, const void *, void *, void **);
+GraphicsUboFn origGraphicsUbo = nullptr;
+GraphicsUboFn origGraphicsUboTiled = nullptr;
+
+void previewGraphicsUbo(GraphicsUboFn orig, bool tiled, void *self, void *lut1, void *lut2, void *noise, int arg4,
+                        bool arg5, void *paramSet, const void *size, void *manager, void **outUbo) {
+    const auto *scope = plainPreviewUboScope;
+    auto *p = static_cast<uint8_t *>(paramSet);
+    const bool targeted = scope && scope->path && lut1 && !lut2 && !gAdobePair && p && nvStringEquals
+        && (!tiled || scope->call == PlainPreviewCall::HdrTexture)
+        && nvStringEquals(p + 0x18, {int(scope->path->size()), scope->path->data()});
+    struct RestoreFlags {
+        uint8_t *p;
+        uint8_t in, out;
+        ~RestoreFlags() { if (p) { p[0x239] = in; p[0x23a] = out; } }
+    } restore{targeted ? p : nullptr, targeted ? p[0x239] : uint8_t(0), targeted ? p[0x23a] : uint8_t(0)};
+    if (targeted) {
+        p[0x239] = 0;  // Neither HLG nor a P3 matrix may reinterpret the address.
+        if (scope->call == PlainPreviewCall::HdrTexture) p[0x23a] = 0;  // B already emits HLG.
+    }
+    orig(self, lut1, lut2, noise, arg4, arg5, paramSet, size, manager, outUbo);
+    if (targeted) scope->addressed = true;
+}
+
+void hookGraphicsUbo(void *self, void *lut1, void *lut2, void *noise, int arg4, bool arg5, void *paramSet,
+                     const void *size, void *manager, void **outUbo) {
+    previewGraphicsUbo(origGraphicsUbo, false, self, lut1, lut2, noise, arg4, arg5, paramSet, size, manager, outUbo);
+}
+
+void hookGraphicsUboTiled(void *self, void *lut1, void *lut2, void *noise, int arg4, bool arg5, void *paramSet,
+                          const void *size, void *manager, void **outUbo) {
+    previewGraphicsUbo(origGraphicsUboTiled, true, self, lut1, lut2, noise, arg4, arg5, paramSet, size, manager, outUbo);
+}
+
+
+
+
+using RenderTile = int (*)(void *, void *, int, int, int, int, int, int, int, int, const void *, int);
+RenderTile origTile;
+int hookTile(void *core, void *effect, int input, int w, int h, int x, int y, int output, int ow, int oh,
+             const void *param, int flags) {
+    AdobeFilterPair pair(effect, param, false);
+    PlainPreviewUboScope split(PlainPreviewCall::Position, param, effect && !pair.active());
+    const int ret = origTile(core, effect, input, w, h, x, y, output, ow, oh, param, flags);
+    if (ret > 0 && split.addressed && output > 0 && ow > 0 && oh > 0)
+        master_preview::recordPreviewAtlas(GLuint(output), ow, oh, split.applied);
+    return ret;
+}
+
 using RenderHdrTexture = int (*)(void *, void *, const GpuTextureInfo *, unsigned, GpuTextureInfo *, const void *, const void *, int);
 RenderHdrTexture origHdrTexture;
 int hookHdrTexture(void *core, void *effect, const GpuTextureInfo *in, unsigned n, GpuTextureInfo *out, const void *param,
                    const void *metadata, int flags) {
+    AdobeFilterPair pair(effect, param, false);
+    PlainPreviewUboScope split(PlainPreviewCall::HdrTexture, param,
+        effect && !pair.active() && in && n == 1 && out && in->transfer == 2 && out->transfer == 2);
+    AdobeLookup<GpuTextureInfo> lookup;
+    lookup.bind(pair, in, n, out);
+    auto render = [&](const GpuTextureInfo *frames) {
+        int ret = origHdrTexture(core, effect, frames, n, out, param, metadata, flags);
+        if (ret > 0 && split.addressed && out && out->texture && out->width && out->height)
+            master_preview::renderPreviewGrade(out->texture, GLsizei(out->width), GLsizei(out->height),
+                                           master_preview::PreviewTarget::Center, split.applied->grade);
+        return ret;
+    };
     const SoftFilter *filter = filterFor(param);
     if (!inGallery()) gPreviewFilter.store(filter);
     Transfer tr;
-    if (!filter || !in || n < 1 || !out || !transferOf(out->transfer, tr)) return origHdrTexture(core, effect, in, n, out, param, metadata, flags);
+    if (!filter || !in || n < 1 || !out || !transferOf(out->transfer, tr)) return render(in);
     if (!inGallery()) {
         // The camera's preview was scattered on the LMT's input, in the BasicTone draw.
         StockSoftOff off(param);
-        return origHdrTexture(core, effect, in, n, out, param, metadata, flags);
+        return render(in);
     }
     // The soft light acts on the light reaching the filter: scatter the input frame, then let the
     // filter (look, palette, film) render it.
     GLuint scattered = scatterScratch(int(in[0].width), int(in[0].height));
-    if (!scattered) return origHdrTexture(core, effect, in, n, out, param, metadata, flags);
+    if (!scattered) return render(in);
     scatterTexture(in[0].texture, scattered, int(in[0].width), int(in[0].height), *filter, tr);
     std::vector<GpuTextureInfo> inputs(in, in + n);
     inputs[0].texture = scattered;
     StockSoftOff off(param);
-    return origHdrTexture(core, effect, inputs.data(), n, out, param, metadata, flags);
+    return render(inputs.data());
 }
 
 using RenderHardwareBuffer = int (*)(void *, void *, const HardwareBufferInfo *, unsigned, const HardwareBufferInfo *, const void *,
                                      const void *, int);
 RenderHardwareBuffer origHardwareBuffer;
+bool usesPlainHardwareLookup(const void *param, const HardwareBufferInfo *in, unsigned n,
+                             const HardwareBufferInfo *out) {
+    const int family = gPlainSplitFamily;
+    const auto *quick = gMasterQuickSplit;
+    if ((family != meishe_lookup::kLogFamily && family != meishe_lookup::kNikonFamily && !quick)
+        || !param || !in || !out || n != 1 || !in->buffer || !out->buffer
+        || in->transfer != 2 || out->transfer != 2) return false;
+
+    const auto &path = *reinterpret_cast<const std::string *>(static_cast<const uint8_t *>(param) + 8);
+    const auto name = meishe_lookup::singleFilterName(path);
+    if (name.empty()) return false;
+    const bool captureName = meishe_lookup::captureFilterMatches(name, family);
+    const bool quickName = quick && meishe_lookup::selectedFilterMatches(name, quick->family, quick->look);
+    if (!captureName && !quickName) return false;
+
+    AHardwareBuffer_Desc input{}, output{};
+    AHardwareBuffer_describe(in->buffer, &input);
+    AHardwareBuffer_describe(out->buffer, &output);
+    const meishe_lookup::BufferLayout inLayout{input.width, input.height, input.format};
+    const meishe_lookup::BufferLayout outLayout{output.width, output.height, output.format};
+    return (captureName && meishe_lookup::captureLayoutMatches(inLayout, outLayout))
+        || (quickName && meishe_lookup::quickLayoutMatches(inLayout, outLayout,
+                uint32_t(quick->width), uint32_t(quick->height)));
+}
+
 int renderHardwareBuffer(void *core, void *effect, const HardwareBufferInfo *in, unsigned n, const HardwareBufferInfo *out,
-                         const void *param, const void *metadata, int flags) {
+                         const void *param, const void *metadata, int flags, bool plainRawLookup) {
+    auto callOriginal = [&](const HardwareBufferInfo *callIn, const HardwareBufferInfo *callOut) {
+        if (!plainRawLookup) return origHardwareBuffer(core, effect, callIn, n, callOut, param, metadata, flags);
+        HardwareBufferInfo lutIn = *callIn, lutOut = *callOut;
+        lutIn.primaries = lutOut.primaries = 0;
+        lutIn.transfer = lutOut.transfer = 0;
+        return origHardwareBuffer(core, effect, &lutIn, n, &lutOut, param, metadata, flags);
+    };
     const SoftFilter *filter = filterFor(param);
     Transfer tr;
-    gCaptureSoft.store(filter != nullptr);
     if (!filter || !in || n < 1 || !in[0].buffer || !out || !out->buffer || !transferOf(uint32_t(in[0].transfer), tr)) {
-        return origHardwareBuffer(core, effect, in, n, out, param, metadata, flags);
+        return callOriginal(in, out);
     }
     if (!inGallery()) {
         // The camera's own captures were scattered on their linear light in ProProc.
         StockSoftOff off(param);
-        return origHardwareBuffer(core, effect, in, n, out, param, metadata, flags);
+        return callOriginal(in, out);
     }
     AHardwareBuffer_Desc desc{};
     AHardwareBuffer_describe(in[0].buffer, &desc);
@@ -1857,16 +2173,22 @@ int renderHardwareBuffer(void *core, void *effect, const HardwareBufferInfo *in,
     int ret;
     {
         StockSoftOff off(param);
-        ret = origHardwareBuffer(core, effect, inputs.data(), n, out, param, metadata, flags);
+        ret = callOriginal(inputs.data(), out);
     }
     if (scattered) AHardwareBuffer_release(scattered);
     return ret;
 }
 
+
+
 // The filter node's output of a MonoPan50 capture gets the original grain (range 1 = full).
 int hookHardwareBuffer(void *core, void *effect, const HardwareBufferInfo *in, unsigned n, const HardwareBufferInfo *out,
                        const void *param, const void *metadata, int flags) {
-    int ret = renderHardwareBuffer(core, effect, in, n, out, param, metadata, flags);
+    AdobeFilterPair pair(effect, param, true);
+    const bool plainRawLookup = effect && !pair.active() && usesPlainHardwareLookup(param, in, n, out);
+    AdobeLookup<HardwareBufferInfo> lookup;
+    lookup.bind(pair, in, n, out);
+    int ret = renderHardwareBuffer(core, effect, in, n, out, param, metadata, flags, plainRawLookup);
     __android_log_print(ANDROID_LOG_INFO, TAG, "MsRenderHardwareBuffer ret %d, out %p, range %d, monopan %d", ret,
                         out ? static_cast<void *>(out->buffer) : nullptr, out ? out->range : -1, int(monoPanSelected()));
     if (ret > 0 && out && out->buffer) {
@@ -1886,7 +2208,7 @@ int hookHardwareBuffer(void *core, void *effect, const HardwareBufferInfo *in, u
 
 // ---- capture through host buffers (the V1 filter node: GR) -----------------------------------
 //
-// The GR mode runs the camera's older filter node (gr_basictone.cpp), which renders host (CPU)
+// The GR mode runs the camera's older filter node (camera_capture_hooks.cpp), which renders host (CPU)
 // buffers: the HDR entry for a 10-bit frame (P010, yuv type 5) and the plain entry for an 8-bit
 // frame (NV21, yuv type 1). The frame is the same HLG signal the master filter node gets. An
 // element of the info array, as the node fills it (0xd0 bytes):
@@ -1955,8 +2277,8 @@ using RenderPlain = int (*)(void *, void *, const void *, const void *, int, int
 RenderPlain origPlain;
 int hookPlain(void *core, void *effect, const void *in, const void *out, int type, int matrix, int range, const void *param, int w, int h,
               int flags) {
+    AdobeFilterPair pair(effect, param, true);
     const SoftFilter *filter = filterFor(param);
-    gCaptureSoft.store(filter != nullptr);
     // GR captures were scattered on their linear light in ProProc: only the stock ProMist is kept off here.
     int ret;
     if (filter) {
@@ -1982,8 +2304,8 @@ int hookPlain(void *core, void *effect, const void *in, const void *out, int typ
 using RenderHostBuffer = int (*)(void *, void *, const void *, unsigned, const void *, const void *, int);
 RenderHostBuffer origHostBuffer;
 int hookHostBuffer(void *core, void *effect, const void *in, unsigned n, const void *out, const void *param, int flags) {
+    AdobeFilterPair pair(effect, param, true);
     const SoftFilter *filter = filterFor(param);
-    gCaptureSoft.store(filter != nullptr);
     int ret;
     if (filter) {
         StockSoftOff off(param);
@@ -2005,8 +2327,8 @@ int hookHostBuffer(void *core, void *effect, const void *in, unsigned n, const v
 using RenderHdrHostBuffer = int (*)(void *, void *, const void *, unsigned, const void *, const void *, const void *, int);
 RenderHdrHostBuffer origHdrHostBuffer;
 int hookHdrHostBuffer(void *core, void *effect, const void *in, unsigned n, const void *out, const void *param, const void *meta, int flags) {
+    AdobeFilterPair pair(effect, param, true);
     const SoftFilter *filter = filterFor(param);
-    gCaptureSoft.store(filter != nullptr);
     int ret;
     if (filter) {
         StockSoftOff off(param);
@@ -2025,55 +2347,53 @@ int hookHdrHostBuffer(void *core, void *effect, const void *in, unsigned n, cons
     return ret;
 }
 
-// ---- capture: HDRTransform's local fusion off -------------------------------------------------
-//
-// The quick image and the preview render the HLG frame through the master tone curve alone; the
-// main image goes through HDRTransform processMasterV2, whose TmcDownTransEF::odtFusionPro (at 1K)
-// takes the base from the tone-curve rendition and the detail of two pyramid levels from the
-// linear rendition. That adds about 8 % local contrast at 0.03-0.5 degree over the whole frame,
-// the scales the soft light lowers. With 关闭对比度增强 on and a replaced soft light the fused image is the tone-curve
-// rendition itself, so the main image renders as the preview does.
-//
-// static odtFusionPro(CLBuffer &bright, CLBuffer &dark, CLBuffer &out, bool, bool): bright feeds
-// buildPyramid, dark buildPyramidLaplacian.
-
-using OdtFusionPro = int (*)(void *bright, void *dark, void *out, bool, bool);
-using CopyTo = int (*)(const void *self, void *dst, const bool &blocking);
-// Both HDRTransform libraries carry their own copy; the main image uses the Camera one.
-template <int Lib>
-struct FusionHook {
-    static OdtFusionPro orig;
-    static CopyTo copyTo;
-    static int call(void *bright, void *dark, void *out, bool a, bool b) {
-        if (!gNoLocalContrast.load() || !gCaptureSoft.load() || !copyTo) return orig(bright, dark, out, a, b);
-        bool blocking = true;
-        int ret = copyTo(bright, out, blocking);
-        __android_log_print(ANDROID_LOG_INFO, TAG, "capture: HDRTransform local fusion off (lib %d, copy %d)", Lib, ret);
-        return 0;
-    }
-    static void install(HookFunction hook, const char *name, void *handle) {
-        copyTo = reinterpret_cast<CopyTo>(dlsym(handle, "_ZNK9framework3ocl8CLBuffer6copyToERS1_RKb"));
-        hookExport(hook, handle, "_ZN14TmcDownTransEF12odtFusionProERN9framework3ocl8CLBufferES3_S3_bb",
-                   reinterpret_cast<void *>(&call), reinterpret_cast<void **>(&orig), TAG);
-        __android_log_print(ANDROID_LOG_INFO, TAG, "odtFusionPro hooked in %s (copyTo %p)", name, reinterpret_cast<void *>(copyTo));
-    }
-};
-template <int Lib> OdtFusionPro FusionHook<Lib>::orig = nullptr;
-template <int Lib> CopyTo FusionHook<Lib>::copyTo = nullptr;
-
 }  // namespace
+
+int swapMasterPlainSplitFamily(int next) {
+    const int previous = gPlainSplitFamily;
+    gPlainSplitFamily = next;
+    return previous;
+}
+
+const MasterQuickSplit *swapMasterQuickSplit(const MasterQuickSplit *next) {
+    const auto *previous = gMasterQuickSplit;
+    gMasterQuickSplit = next;
+    return previous;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_local_jiege_hook_mastercolor_MasterColor_nativeSetAppliedPlainPreviewLook(
+        JNIEnv *env, jclass, jstring value, jlong uploadId) {
+    const char *chars = value ? env->GetStringUTFChars(value, nullptr) : nullptr;
+    if (value && !chars) return;
+    commitMasterPreview(uploadId, chars ? chars : "");
+    if (chars) env->ReleaseStringUTFChars(value, chars);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_local_jiege_hook_filterpanel_LegacyFilterPanel_nativeResetPlainPreviewAtlas(JNIEnv *, jclass) {
+    master_preview::resetPreviewAtlas();
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_local_jiege_hook_filterpanel_LegacyFilterPanel_nativeGradePlainPreviewAtlas(JNIEnv *, jclass, jint texture) {
+    return master_preview::gradePreviewAtlas(texture);
+}
+
+void masterFilterTemperature(int kelvin, bool capture) {
+    (capture ? captureKelvin : previewKelvin).store(kelvin);
+}
 
 float softLightFocalMm() { return gFocalMm.load(); }
 
+bool captureSoftLightSkipsLocalContrast(int64_t shot, int64_t timestamp) {
+    std::lock_guard<std::mutex> lock(softLightCaptureMutex);
+    for (const auto &r : softLightFrames)
+        if (r.shot == shot && r.timestamp == timestamp) return r.complete && r.settings.skipLocalContrast;
+    return false;
+}
+
 void onLibraryLoadedForSoftLight(HookFunction hook, const char *name, void *handle) {
-    static bool fusionCamera = false, fusionQuick = false;
-    if (!fusionCamera && std::strstr(name, "libOPAlgoCamHDRTransformCamera.so")) {
-        fusionCamera = true;
-        FusionHook<0>::install(hook, name, handle);
-    } else if (!fusionQuick && std::strstr(name, "libOPAlgoCamHDRTransformQuick.so")) {
-        fusionQuick = true;
-        FusionHook<1>::install(hook, name, handle);
-    }
     // libAlgoInterface dlopens and dlcloses libmsnativefilter.so per capture session, unmapping
     // previous inline patches on APS_UNINIT; re-hook whenever the freshly mapped code lacks our patch.
     if (!std::strstr(name, "libmsnativefilter.so")) return;
@@ -2089,11 +2409,31 @@ void onLibraryLoadedForSoftLight(HookFunction hook, const char *name, void *hand
     static ExportSlot slots[] = {
         {"MsRenderHDRTexture", reinterpret_cast<void *>(hookHdrTexture), reinterpret_cast<void **>(&origHdrTexture)},
         {"MsRenderHardwareBuffer", reinterpret_cast<void *>(hookHardwareBuffer), reinterpret_cast<void **>(&origHardwareBuffer)},
+        {"MsRenderTextureWithPosition", reinterpret_cast<void *>(hookTile), reinterpret_cast<void **>(&origTile)},
         {"MsRender", reinterpret_cast<void *>(hookPlain), reinterpret_cast<void **>(&origPlain)},
         {"MsRenderHostBuffer", reinterpret_cast<void *>(hookHostBuffer), reinterpret_cast<void **>(&origHostBuffer)},
         {"MsRenderHDRHostBuffer", reinterpret_cast<void *>(hookHdrHostBuffer), reinterpret_cast<void **>(&origHdrHostBuffer)},
+        {"_ZN14CNvCompoundLut17FillCommonUboDataEPNS_14Lut3DCacheUnitES1_P11CMraTextureibRKNS_8ParamSetERK7CNvSizebR16CMraStd140Writer",
+         reinterpret_cast<void *>(hookFillCommonUbo), reinterpret_cast<void **>(&origFillCommonUbo)},
+        {"_ZN19CNvCompoundLutTiled17FillCommonUboDataEPNS_14Lut3DCacheUnitES1_P11CMraTextureibRKN14CNvCompoundLut8ParamSetERK7CNvSizebR16CMraStd140Writer",
+         reinterpret_cast<void *>(hookFillCommonUboTiled), reinterpret_cast<void **>(&origFillCommonUboTiled)},
+        {"_ZN14CNvCompoundLut29FillCompoundLutYuvGpsUniformsEP22CNvOpenGLShaderProgramPNS_14Lut3DCacheUnitES3_P11CMraTextureibRKNS_11PipelineKeyERNS_8ParamSetERK7CNvSize",
+         reinterpret_cast<void *>(hookFillYuvGpsUniforms), reinterpret_cast<void **>(&origFillYuvGpsUniforms)},
+        {"_ZN14CNvCompoundLut32GetCompundLutGraphicsPilelineUboEPNS_14Lut3DCacheUnitES1_P11CMraTextureibRNS_8ParamSetERK7CNvSizeP24CNvFilterResourceManagerPP10CMraBuffer",
+         reinterpret_cast<void *>(hookGraphicsUbo), reinterpret_cast<void **>(&origGraphicsUbo)},
+        {"_ZN19CNvCompoundLutTiled32GetCompundLutGraphicsPilelineUboEPNS_14Lut3DCacheUnitES1_P11CMraTextureibRN14CNvCompoundLut8ParamSetERK7CNvSizeP24CNvFilterResourceManagerPP10CMraBuffer",
+         reinterpret_cast<void *>(hookGraphicsUboTiled), reinterpret_cast<void **>(&origGraphicsUboTiled)},
     };
     std::lock_guard<std::mutex> guard(hookMutex);
+    nvStringEquals = reinterpret_cast<NvStringEquals>(dlsym(handle, "_ZNK9CNvStringeqE15CNvLatin1String"));
+    setUniformFloat = reinterpret_cast<SetUniformFloatFn>(dlsym(handle, "_ZN22CNvOpenGLShaderProgram15setUniformValueEif"));
+    setUniformInt = reinterpret_cast<SetUniformIntFn>(dlsym(handle, "_ZN22CNvOpenGLShaderProgram15setUniformValueEii"));
+    if (!inGallery() && !adobe_shader::unpack) {
+        hook(dlsym(handle, "uncompress"), reinterpret_cast<void *>(adobe_shader::previewSource),
+             reinterpret_cast<void **>(&adobe_shader::unpack));
+        hook(dlsym(handle, "glShaderSource"), reinterpret_cast<void *>(adobe_shader::captureSource),
+             reinterpret_cast<void **>(&adobe_shader::source));
+    }
     int hookedCount = 0;
     for (ExportSlot &slot : slots) {
         void *addr = dlsym(handle, slot.symbol);
@@ -2149,9 +2489,13 @@ extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_softlight_SoftLight_nati
 }
 
 extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_softlight_SoftLight_nativeLatchCapture(JNIEnv *, jclass) {
+    timespec now{};
+    if (clock_gettime(CLOCK_BOOTTIME, &now) != 0) return;
+    const int64_t stamp = int64_t(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
     const SoftFilter *f = gMasterMode.load() && gStockOn.load() ? gPreviewFilter.load() : nullptr;
-    gCaptureFilter.store(f);
-    __android_log_print(ANDROID_LOG_INFO, TAG, "capture request: %s", !f ? "no replaced soft light" : f == &kHdf ? "HDF" : f == &kBlackMist ? "black mist" : "white mist");
+    std::lock_guard<std::mutex> lock(softLightCaptureMutex);
+    softLightShutters.insert_or_assign(stamp, SoftLightShutter{f, gNoLocalContrast.load()});
+    while (softLightShutters.size() > 96) softLightShutters.erase(softLightShutters.begin());
 }
 
 extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_softlight_SoftLight_nativeSetStockOn(JNIEnv *, jclass, jboolean on) {
@@ -2159,7 +2503,17 @@ extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_softlight_SoftLight_nati
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_local_jiege_hook_softlight_SoftLightPreview_nativeActive(JNIEnv *, jclass) {
-    return previewFilter() != nullptr;
+    if (!previewFilter()) return false;
+    EGLContext ctx = eglGetCurrentContext();
+    if (ctx == EGL_NO_CONTEXT) return false;
+    GlPipeline &p = gPipelines[ctx];
+    if (p.builtinCurve) return true;
+    // Prepare the curve before redirecting the stock draw to the scatter framebuffer.
+    GLint bound;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    GLuint curve = curveFor(p, kBuiltin);
+    glBindTexture(GL_TEXTURE_2D, bound);
+    return curve != 0;
 }
 
 // Before the stage-1 draw: our code frame is bound in place of the target, at the target's size.

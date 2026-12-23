@@ -14,7 +14,7 @@ import local.jiege.hook.common.Symbols;
 import local.jiege.settings.ModuleSettings;
 
 /**
- * Keeps the flash state and the live photo state per mode, instead of one value shared by all
+ * Keeps the flash state, the live photo state and the photo ratio per mode, instead of one value shared by all
  * photo modes.
  *
  * The camera switches modes through ModeSwitch.switch(fromMode, toMode, caller) (the mode switcher
@@ -24,8 +24,11 @@ import local.jiege.settings.ModuleSettings;
  * entered mode's saved value, if it has one, is put back. A mode entered for the first time keeps
  * the current value.
  *
- * The Pro gear of the master mode (key_master_mode_auto_option, Boolean: true = Auto) is shared by 大师 and
- * 理光 (both run ProMode); it is kept per mode the same way, always.
+ * The photo ratio (pref_camera_photo_ratio_key, String: "standard", "16_9", "3_2" ...) is not swapped but virtualised: the
+ * camera changes it by itself while a mode switch is still running (a value put back at the switch was overwritten ~30 ms
+ * later), so every read of the shared key answers with the current mode's own value and every write is also kept for the
+ * current mode. A mode that never stored a ratio gets its value fixed when it is left. A mode only reads a ratio it stored
+ * itself, so a ratio another mode lacks (3_2) never reaches it.
  *
  * Shared keys: flash pref_camera_flashmode_key (per camera id; its holder is the class whose
  * static initialiser defines it), live photo pref_live_photo_key (one of the keys the mode switch
@@ -40,8 +43,9 @@ public final class ModeStateSplit {
     private static final String TAG = "ModeStateSplit";
     private static final String RETRO_CAMERA = "retroCamera";
 
-    /** The mode a switch is entering (the mode the camera shows once it returns), null before the first switch. */
-    private static volatile String currentMode;
+    private static final State FLASH = new State("flash", ModuleSettings.FLASH_PER_MODE, "pref_camera_flashmode_key", "DataKeys.cameraPrefs");
+    private static final State LIVE = new State("live", ModuleSettings.LIVE_PHOTO_PER_MODE, "pref_live_photo_key", "DataKeys.prefs");
+    private static final State RATIO = new State("ratio", ModuleSettings.RATIO_PER_MODE, "pref_camera_photo_ratio_key", "DataKeys.prefs");
 
     private ModeStateSplit() {}
 
@@ -53,18 +57,14 @@ public final class ModeStateSplit {
         Object sharedKey;
         final String factory;
         final String prefix;
-        final boolean stockRetroSwap;
-        final Class<?> valueType;
         final Map<String, Object> modeKeys = new HashMap<>();
 
-        State(String name, String setting, String preference, String factory, String prefix, boolean stockRetroSwap, Class<?> valueType) {
-            this.valueType = valueType;
+        State(String name, String setting, String preference, String factory) {
             this.name = name;
             this.setting = setting;
             this.preference = preference;
             this.factory = factory;
-            this.prefix = prefix;
-            this.stockRetroSwap = stockRetroSwap;
+            this.prefix = preference + "_jiege_";
         }
     }
 
@@ -78,44 +78,42 @@ public final class ModeStateSplit {
 
     private static void install(final ClassLoader classLoader) {
         final Symbols symbols = Symbols.get();
-        final State[] states = {
-            // DataKeys.cameraPrefs: per-camera-id file, like the flash key itself.
-            new State("flash", ModuleSettings.FLASH_PER_MODE, "pref_camera_flashmode_key", "DataKeys.cameraPrefs", "pref_camera_flashmode_key_jiege_", false, String.class),
-            new State("live", ModuleSettings.LIVE_PHOTO_PER_MODE, "pref_live_photo_key", "DataKeys.prefs", "pref_live_photo_key_jiege_", true, String.class),
-            // The DataKey is found by the preference name in the Keys.proAuto holders.
-            new State("proGear", null, "key_master_mode_auto_option", "DataKeys.cameraPrefs", "key_master_mode_auto_option_jiege_", false, Boolean.class),
-        };
         symbols.method("DataKeys.cameraPrefs");
         symbols.method("DataKeys.prefs");
 
-        XposedBridge.hookMethod(symbols.method("ModeSwitch.switch"), new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam param) {
-                String from = (String) param.args[0];
-                String to = (String) param.args[1];
-                if (TextUtils.isEmpty(from) || TextUtils.isEmpty(to) || from.equals(to)) return;
-                currentMode = to;
-                for (State state : states) {
-                    if (state.setting != null && !Settings.get(state.setting)) continue;
-                    if (state.stockRetroSwap && (RETRO_CAMERA.equals(from) || RETRO_CAMERA.equals(to))) continue;
-                    try {
-                        if (state.sharedKey == null) state.sharedKey = sharedKey(symbols, classLoader, state);
-                        // DataManager.getOr(key, default) dereferences the default; "" marks "not stored".
-                        // A Boolean setting is kept as text under the per-mode keys (the shared value defaults to true).
-                        boolean bool = state.valueType == Boolean.class;
-                        Object current = DataStore.get(symbols, classLoader, state.sharedKey, bool ? (Object) Boolean.TRUE : "");
-                        if (!"".equals(current)) DataStore.put(symbols, classLoader, modeKey(symbols, state, from), bool ? current.toString() : current);
-                        Object saved = DataStore.get(symbols, classLoader, modeKey(symbols, state, to), "");
-                        boolean restore = !"".equals(saved);
-                        if (restore) DataStore.put(symbols, classLoader, state.sharedKey, bool ? (Object) Boolean.valueOf((String) saved) : saved);
-                        Log.i(TAG, state.name + " " + from + "=" + current + " -> " + to + "=" + (restore ? saved : current + " (first visit)"));
-                    } catch (Throwable error) {
-                        Log.e(TAG, state.name + " swap failed " + from + " -> " + to, error);
-                    }
-                }
-            }
-        });
-        Log.guard(TAG, "live photo auto turn on", () -> installAutoOn(symbols, classLoader, states[1]));
+        Log.guard(TAG, "live photo auto turn on", () -> installAutoOn(symbols, classLoader, LIVE));
+        Log.guard(TAG, "photo ratio per mode", () -> installRatio(symbols, classLoader));
         Log.i(TAG, "installed");
+    }
+
+    static void switchMode(Symbols symbols, ClassLoader loader, String from, String to) {
+        swap(symbols, loader, FLASH, from, to);
+        // POP owns its own slot. Stock exchanges it with the live key during the switch.
+        if (!RETRO_CAMERA.equals(from)) swap(symbols, loader, LIVE, from, to);
+    }
+
+    static void afterStockSwitch(Symbols symbols, ClassLoader loader, String from, String to) throws Throwable {
+        if (RETRO_CAMERA.equals(from) && !TextUtils.isEmpty(to) && !RETRO_CAMERA.equals(to)
+                && Settings.get(LIVE.setting)) restore(symbols, loader, LIVE, to);
+    }
+
+    private static void swap(Symbols symbols, ClassLoader loader, State state, String from, String to) {
+        if (!Settings.get(state.setting)) return;
+        try {
+            if (state.sharedKey == null) state.sharedKey = sharedKey(symbols, state);
+            Object current = DataStore.get(symbols, loader, state.sharedKey, "");
+            if (!"".equals(current)) DataStore.put(symbols, loader, modeKey(symbols, state, from), current);
+            if (state != LIVE || !RETRO_CAMERA.equals(to)) restore(symbols, loader, state, to);
+        } catch (Throwable error) {
+            Log.e(TAG, state.name + " swap failed " + from + " -> " + to, error);
+        }
+    }
+
+    private static void restore(Symbols symbols, ClassLoader loader, State state, String mode) throws Throwable {
+        Object saved = DataStore.get(symbols, loader, modeKey(symbols, state, mode), "");
+        if ("".equals(saved)) return;
+        if (state.sharedKey == null) state.sharedKey = sharedKey(symbols, state);
+        DataStore.put(symbols, loader, state.sharedKey, saved);
     }
 
     /**
@@ -127,10 +125,11 @@ public final class ModeStateSplit {
     private static void installAutoOn(Symbols symbols, ClassLoader classLoader, State live) {
         XposedBridge.hookMethod(symbols.method("LivePhoto.autoOn"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
-                String mode = currentMode;
-                if (mode == null || RETRO_CAMERA.equals(mode) || !Settings.get(live.setting)) return;
+                if (!Settings.get(live.setting)) return;
                 try {
-                    if (live.sharedKey == null) live.sharedKey = sharedKey(symbols, classLoader, live);
+                    String mode = CameraMode.current();
+                    if (RETRO_CAMERA.equals(mode)) return;
+                    if (live.sharedKey == null) live.sharedKey = sharedKey(symbols, live);
                     Object now = DataStore.get(symbols, classLoader, live.sharedKey, "");
                     Object saved = DataStore.get(symbols, classLoader, modeKey(symbols, live, mode), "");
                     if (!"off".equals(now) || !"off".equals(saved)) return;
@@ -143,10 +142,74 @@ public final class ModeStateSplit {
         });
     }
 
+    private static final Map<Object, Boolean> RATIO_KEYS = java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
+
+    private static boolean isRatioKey(Object key) {
+        if (key == null) return false;
+        Boolean known = RATIO_KEYS.get(key);
+        if (known == null) {
+            try {
+                known = Reflection.hasStringField(key, RATIO.preference);
+            } catch (Throwable error) {
+                known = Boolean.FALSE;
+            }
+            RATIO_KEYS.put(key, known);
+        }
+        return known;
+    }
+
+    private static void installRatio(Symbols symbols, ClassLoader classLoader) {
+        symbols.method("DataKeys.prefs");
+        XC_MethodHook read = new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (!isRatioKey(param.args[0]) || !Settings.get(RATIO.setting)) return;
+                try {
+                    String mode = CameraMode.current();
+                    Object saved = DataStore.get(symbols, classLoader, modeKey(symbols, RATIO, mode), "");
+                    if (saved instanceof String && !((String) saved).isEmpty()) param.setResult(saved);
+                } catch (Throwable error) {
+                    Log.e(TAG, "ratio read failed", error);
+                }
+            }
+        };
+        XC_MethodHook write = new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                if (!(param.args[1] instanceof String) || !isRatioKey(param.args[0]) || !Settings.get(RATIO.setting)) return;
+                try {
+                    String mode = CameraMode.current();
+                    DataStore.put(symbols, classLoader, modeKey(symbols, RATIO, mode), param.args[1]);
+                } catch (Throwable error) {
+                    Log.e(TAG, "ratio write failed", error);
+                }
+            }
+        };
+        XposedBridge.hookMethod(symbols.method("DataManager.get"), read);
+        XposedBridge.hookMethod(symbols.method("DataManager.getOr"), read);
+        XposedBridge.hookMethod(symbols.method("DataManager.put"), write);
+        XposedBridge.hookMethod(symbols.method("DataManager.putSync"), write);
+    }
+
+    /** A mode that never stored a ratio keeps the one it shows now, so later writes of other modes cannot reach it. */
+    static void materializeRatio(Symbols symbols, ClassLoader classLoader, String mode) {
+        if (!Settings.get(RATIO.setting)) return;
+        try {
+            Object saved = DataStore.get(symbols, classLoader, modeKey(symbols, RATIO, mode), "");
+            if (saved instanceof String && !((String) saved).isEmpty()) return;
+            if (RATIO.sharedKey == null) RATIO.sharedKey = sharedKey(symbols, RATIO);
+            Object shown = DataStore.get(symbols, classLoader, RATIO.sharedKey, "");
+            if (shown instanceof String && !((String) shown).isEmpty()) {
+                DataStore.put(symbols, classLoader, modeKey(symbols, RATIO, mode), shown);
+                Log.i(TAG, "ratio " + mode + " fixed at " + shown);
+            }
+        } catch (Throwable error) {
+            Log.e(TAG, "ratio materialise failed for " + mode, error);
+        }
+    }
+
     /** Flash: from its defining holder. Live photo: the mode switch's own key of that name. */
-    private static Object sharedKey(Symbols symbols, ClassLoader classLoader, State state) throws Throwable {
-        if ("proGear".equals(state.name)) return DataStore.key(symbols, "Keys.proAuto", state.preference);
-        if ("flash".equals(state.name)) return DataStore.key(symbols, "Keys.flash", state.preference);
+    private static Object sharedKey(Symbols symbols, State state) throws Throwable {
+        if (state == FLASH) return DataStore.key(symbols, "Keys.flash", state.preference);
+        if (state == RATIO) return DataStore.key(symbols, "Keys.photoRatio", state.preference);
         for (Field field : symbols.<Field>all("ModeSwitch.keys")) {
             Object key = field.get(null);
             if (key != null && Reflection.hasStringField(key, state.preference)) return key;

@@ -57,7 +57,7 @@ final class LeicaStyle extends MasterStyle {
     private static final Param[] ALL_PARAMS = LeicaWb.concat(PARAMS, WB_KELVIN);
 
     LeicaStyle() {
-        super(8, "M9", "徕卡 M9 色彩与影调");
+        super(MasterStyles.STYLE_LEICA, "M9", "徕卡 M9 色彩与影调");
     }
 
     @Override public Choice[] choices() {

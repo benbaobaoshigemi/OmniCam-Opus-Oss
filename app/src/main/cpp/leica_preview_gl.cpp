@@ -37,6 +37,7 @@ struct Target {
     GLenum readType = GL_UNSIGNED_BYTE;
     size_t byteSize = size_t(kFboW) * kFboH * 4;
     int writeSlot = 0, pendingSlot = 0, pendingModel = 0, passModel = 0;
+    jlong passSerial = 0, pendingSerial = 0;
     bool pending = false;
 };
 
@@ -121,7 +122,7 @@ void setEnabled(GLenum cap, GLboolean on) {
 }  // namespace
 
 // Before the extra draw: binds the sample target and sets uLeicaSample to the model. False when no target can be used.
-extern "C" JNIEXPORT jboolean JNICALL Java_local_jiege_hook_mastercolor_LeicaAwbSampler_nativeBeginPass(JNIEnv *, jclass, jint loc, jint model) {
+extern "C" JNIEXPORT jboolean JNICALL Java_local_jiege_hook_mastercolor_LeicaAwbSampler_nativeBeginPass(JNIEnv *, jclass, jint loc, jint model, jlong serial) {
     Target *t = currentTarget();
     if (!t || loc < 0 || model < 1 || model > 3 || t->pending) return JNI_FALSE;
     if (!t->initTried) init(*t);
@@ -139,6 +140,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_local_jiege_hook_mastercolor_LeicaAwb
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
     glViewport(0, 0, viewportW(model), viewportH(model));
     t->passModel = model;
+    t->passSerial = serial;
     glDisable(GL_BLEND);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
@@ -161,6 +163,7 @@ extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_mastercolor_LeicaAwbSamp
         t->pendingSlot = t->writeSlot;
         t->writeSlot ^= 1;
         t->pendingModel = t->passModel;
+        t->pendingSerial = t->passSerial;
         t->pending = true;
     } else {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "sample readback error 0x%x", unsigned(err));
@@ -176,12 +179,12 @@ extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_mastercolor_LeicaAwbSamp
 }
 
 // The queued readback as RGB triples of LMT-input codes: M9 551 R/G windows then 551 B windows, M240 900 windows row major; null when
-// none is queued or it was taken for another model.
-extern "C" JNIEXPORT jfloatArray JNICALL Java_local_jiege_hook_mastercolor_LeicaAwbSampler_nativeDrain(JNIEnv *env, jclass, jint model) {
+// none is queued or it was taken for another model or earlier activation.
+extern "C" JNIEXPORT jfloatArray JNICALL Java_local_jiege_hook_mastercolor_LeicaAwbSampler_nativeDrain(JNIEnv *env, jclass, jint model, jlong serial) {
     Target *t = currentTarget();
     if (!t || !t->pending) return nullptr;
     t->pending = false;
-    if (t->pendingModel != model) return nullptr;
+    if (t->pendingModel != model || t->pendingSerial != serial) return nullptr;
     const int width = viewportW(model);
     GLint prevPbo = 0;
     glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPbo);

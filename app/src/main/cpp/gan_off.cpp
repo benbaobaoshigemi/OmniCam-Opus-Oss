@@ -39,8 +39,6 @@ int hookedEnhanceDecision(void *self, void *a1, void *a2, void *a3, const void *
 }  // namespace
 
 void onLibraryLoadedForTeleSrOff(HookFunction hook, const char *name, void *handle) {
-    static bool hooked = false;
-    if (hooked || !name || !std::strstr(name, kLibraryName)) return;
-    hooked = true;
+    if (!name || !std::strstr(name, kLibraryName)) return;
     hookExport(hook, handle, kSymbol, reinterpret_cast<void *>(hookedEnhanceDecision), reinterpret_cast<void **>(&original), kTag);
 }

@@ -1,13 +1,14 @@
 package local.jiege.hook.mastercolor;
 
 import android.opengl.GLES20;
+import android.os.SystemClock;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import local.jiege.hook.common.Log;
 
 /**
- * Samples the preview's Leica AWB windows (M9 sparse lattice, M240 30 x 30 grid) inside the BasicTone program
- * (leica_preview_gl.cpp), 5 times a second.
+ * Samples the preview's Leica AWB windows inside the BasicTone program
+ * (leica_preview_gl.cpp).
  *
  * The BasicTone shader gets a Leica branch (inject): with uLeicaSample set it outputs the camera's windows of its own source sampler
  * instead of the graded pixel. Right after the stock BasicTone draw, the same draw is issued once more into a small target with that
@@ -15,7 +16,8 @@ import local.jiege.hook.common.Log;
  */
 final class LeicaAwbSampler {
     private static final String TAG = "LeicaAwbSampler";
-    private static final long SAMPLE_INTERVAL_MS = 200;
+    private static final long IDLE_INTERVAL_MS = 200;
+    private static final long TRACK_INTERVAL_MS = 30; // at most one sample per 30 fps preview frame
     private static final String SOURCE_DECL = "uniform __samplerExternal2DY2YEXT uTextureSampler;";
     private static final String MAIN = "void main() {";
 
@@ -51,19 +53,34 @@ final class LeicaAwbSampler {
         "    return vec4(clamp(sum * 0.25, 0.0, 1.0), 1.0);\n" +
         "}\n\n";
 
-    private static volatile int model;   // 0 off, 1 M9, 2 M240, 3 M10-R
+    private record Sampling(int model, long serial) {} // 0 off, 1 M9, 2 M240, 3 M10-R
+    private static volatile Sampling sampling = new Sampling(0, 0);
     /** BasicTone program and its uLeicaSample location, used on this thread until its draw. */
     private static final ThreadLocal<int[]> pendingProgram = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> inPass = new ThreadLocal<>();
-    private static long lastSampleMs;
+    private static volatile long lastSampleMs;
+    private static volatile long trackUntilMs;
     private static boolean logged;
 
     private LeicaAwbSampler() {}
 
     static void setActive(int on) {
-        if (model != on) Log.i(TAG, "model=" + on);
-        model = on;
-        if (on == 0) lastSampleMs = 0;
+        Sampling current = sampling;
+        if (current.model == on) return;
+        sampling = new Sampling(on, current.serial + 1);
+        lastSampleMs = 0;
+        if (on != 0) followLight();
+        Log.i(TAG, "model=" + on);
+    }
+
+    // Collect enough consecutive frames for the median and three smoothing time constants.
+    static void followLight() {
+        trackUntilMs = SystemClock.elapsedRealtime() + 3 * LeicaAwbSmoother.TAU_MS;
+    }
+
+    static boolean isCurrent(int model, long serial) {
+        Sampling current = sampling;
+        return current.model == model && current.serial == serial;
     }
 
     /** The Leica branch for a BasicTone shader source with a Y2Y source sampler; null for any other shader. */
@@ -76,7 +93,7 @@ final class LeicaAwbSampler {
     }
 
     static void onShaderUse(int program, boolean basicTone) {
-        if (model == 0 || !basicTone || program <= 0) {
+        if (sampling.model == 0 || !basicTone || program <= 0) {
             pendingProgram.remove();
             return;
         }
@@ -92,7 +109,8 @@ final class LeicaAwbSampler {
     static void installCamera() {
         XC_MethodHook draw = new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                final int m = model;
+                final Sampling active = sampling;
+                final int m = active.model;
                 if (m == 0 || inPass.get() != null) return;
                 int[] p = pendingProgram.get();
                 if (p == null) return;
@@ -100,18 +118,20 @@ final class LeicaAwbSampler {
                 GLES20.glGetIntegerv(GLES20.GL_CURRENT_PROGRAM, current, 0);
                 if (current[0] != p[0]) return;
                 pendingProgram.remove();
-                float[] samples = nativeDrain(m);
-                if (samples != null) {
+                float[] samples = nativeDrain(m, active.serial);
+                long now = SystemClock.elapsedRealtime();
+                if (samples != null && now - lastSampleMs <= LeicaAwbSmoother.SAMPLE_MAX_AGE_MS) {
                     if (!logged) {
                         logged = true;
                         int mid = samples.length / 6;
                         Log.i(TAG, String.format("first sample model %d, %d windows, centre=(%.4f, %.4f, %.4f)", m, samples.length / 3,
                             samples[3 * mid], samples[3 * mid + 1], samples[3 * mid + 2]));
                     }
-                    MasterColor.onPreviewAwbSample(samples);
+                    MasterColor.onPreviewAwbSample(samples, lastSampleMs, m, active.serial);
                 }
-                long now = System.currentTimeMillis();
-                if (now - lastSampleMs < SAMPLE_INTERVAL_MS || !nativeBeginPass(p[1], m)) return;
+                long interval = now < trackUntilMs ? TRACK_INTERVAL_MS : IDLE_INTERVAL_MS;
+                if (sampling != active || now - lastSampleMs < interval
+                        || !nativeBeginPass(p[1], m, active.serial)) return;
                 lastSampleMs = now;
                 inPass.set(Boolean.TRUE);
                 try {
@@ -129,8 +149,8 @@ final class LeicaAwbSampler {
         });
     }
 
-    private static native boolean nativeBeginPass(int locSample, int model);
+    private static native boolean nativeBeginPass(int locSample, int model, long serial);
     private static native void nativeEndPass(int locSample);
-    /** The queued readback of `model`'s windows (null when none is queued or it was of another model). */
-    private static native float[] nativeDrain(int model);
+    /** Discard queued readbacks from another model or an earlier activation of the same model. */
+    private static native float[] nativeDrain(int model, long serial);
 }

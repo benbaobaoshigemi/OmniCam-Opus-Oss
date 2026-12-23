@@ -1,5 +1,8 @@
 package local.jiege.ui
 
+import local.jiege.catalog.logCategory
+import local.jiege.catalog.logPickOrder
+
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -69,6 +72,7 @@ internal fun LogLookScreen(
     listState: LazyListState = rememberLazyListState(),
     store: SettingsStore,
     actions: LogLookActions,
+    engine: Int = LogStyle.INDEX,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -79,15 +83,15 @@ internal fun LogLookScreen(
     var family by remember { mutableIntStateOf(store.getInt(LogStyle.FAMILY)) }
     var arri by remember { mutableIntStateOf(store.getInt(LogStyle.ARRI_LOG)) }
     var apple by remember { mutableIntStateOf(store.getInt(LogStyle.APPLE_LOG)) }
-    var level by remember { mutableIntStateOf(store.getInt(LogStyle.LEVEL)) }
+    var level by remember { mutableIntStateOf(store.getInt(LogStyle.levelKey(engine))) }
     var revision by remember { mutableIntStateOf(0) }
-    val base = remember(family, arri, apple) { LogStyle.base(selections) }
+    val base = remember(family, arri, apple) { LogStyle.baseFor(engine, selections) }
     var pick by remember(base) { mutableIntStateOf(store.getInt(LogStyle.pickKey(base))) }
     val imported = remember(base) { mutableStateListOf<LogLutStore.Item>() }
     var busyMessage by remember { mutableStateOf<String?>(null) }
     var lastBusyMessage by remember { mutableStateOf("正在处理…") }
     busyMessage?.let { lastBusyMessage = it }
-    val active = activeLook == LogStyle.INDEX
+    val active = activeLook == engine
 
     suspend fun reload() {
         val fresh = withContext(Dispatchers.IO) { runCatching { luts.items(base) }.getOrDefault(emptyList()) }
@@ -97,9 +101,9 @@ internal fun LogLookScreen(
     LaunchedEffect(base) { reload() }
 
     fun activate() {
-        if (activeLook == LogStyle.INDEX) return
-        activeLook = LogStyle.INDEX
-        store.setInt(ModuleSettings.MASTER_LOOK, LogStyle.INDEX)
+        if (activeLook == engine) return
+        activeLook = engine
+        store.setInt(ModuleSettings.MASTER_LOOK, engine)
         revision++
     }
 
@@ -165,10 +169,10 @@ internal fun LogLookScreen(
     ) {
         if (!active) {
             item(key = "activate_hint") {
-                InactiveCategoryBanner(label = "当前大师引擎未选中 LOG", onActivate = { activate() })
+                InactiveCategoryBanner(label = "当前大师引擎未选中 ${local.jiege.settings.MasterStyles.byStoredId(engine).label}", onActivate = { activate() })
             }
         }
-        item(key = "log_family") {
+        if (engine == LogStyle.INDEX) item(key = "log_family") {
             UiGroup(title = "LOG") {
                 Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
                     CouiSegmentedBar(
@@ -182,7 +186,7 @@ internal fun LogLookScreen(
                         },
                     )
                 }
-                if (family != 2) {
+                if (family < 2) {
                     UiDivider()
                     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
                         val isArri = family == 0
@@ -214,7 +218,7 @@ internal fun LogLookScreen(
                         onSelected = { idx ->
                             activate()
                             level = idx
-                            store.setInt(LogStyle.LEVEL, idx)
+                            store.setInt(LogStyle.levelKey(engine), idx)
                             revision++
                         },
                     )
@@ -222,9 +226,10 @@ internal fun LogLookScreen(
             }
         }
         val choice = LogStyle.pickLabels(base)
+        val order = logPickOrder(base)
         uiGroupRows(
             key = "log_luts_$base",
-            title = "LUT",
+            title = "${logCategory(base).displayName} LUT",
             footer = if (base.startsWith("arri")) {
                 "点右上角 + 导入 .cube（可多选）。ARRI Look Library 的 Log→Log 风格自动识别，其余按 Log→Rec.709 处理。"
             } else {
@@ -233,11 +238,12 @@ internal fun LogLookScreen(
             count = choice.size + imported.size,
         ) { idx ->
             if (idx < choice.size) {
+                val option = order[idx]
                 CouiRadioRow(
-                    title = choice[idx],
-                    summary = if (idx == 0) LogStyle.baseSummary(base) else null,
-                    selected = active && pick == idx,
-                    onClick = { choose(idx) },
+                    title = choice[option],
+                    summary = if (option == 0) LogStyle.baseSummary(base) else null,
+                    selected = active && pick == option,
+                    onClick = { choose(option) },
                 )
             } else {
                 val item = imported.getOrNull(idx - choice.size) ?: return@uiGroupRows
@@ -262,14 +268,14 @@ internal fun LogLookScreen(
             }
         }
         item(key = "log_exposure") {
-            val lookId = remember(revision, base, pick) { MasterStylesLookId(selections) }
-            ExposureCompensationGroup(store = store, styleIndex = LogStyle.INDEX, lookId = lookId, revision = revision, onInteract = { activate() })
+            val lookId = remember(revision, base, pick) { local.jiege.settings.MasterStyles.byStoredId(engine).lookId(selections) }
+            ExposureCompensationGroup(store = store, styleIndex = engine, lookId = lookId, revision = revision, onInteract = { activate() })
         }
         item(key = "log_white_point") {
-            WhitePointOffsetGroup(store = store, styleIndex = LogStyle.INDEX, revision = revision, onInteract = { activate() })
+            WhitePointOffsetGroup(store = store, styleIndex = engine, revision = revision, onInteract = { activate() })
         }
         item(key = "log_optical_vignette") {
-            OpticalVignetteEngineGroup(store = store, styleIndex = LogStyle.INDEX, onInteract = { activate() })
+            OpticalVignetteEngineGroup(store = store, styleIndex = engine, onInteract = { activate() })
         }
         item(key = "bottom_space") { Spacer(Modifier.height(16.dp)) }
     }
@@ -338,8 +344,6 @@ internal fun LogLookScreen(
     LoadingDialog(visible = busyMessage != null, message = lastBusyMessage, dark = dark, material = material, backdrop = backdrop)
 }
 
-private fun MasterStylesLookId(selections: MasterStyle.IntLookup): String =
-    local.jiege.settings.MasterStyles.byIndex(LogStyle.INDEX).lookId(selections)
 
 @Composable
 private fun LutRowAction(icon: androidx.compose.ui.graphics.vector.ImageVector, description: String, destructive: Boolean?, enabled: Boolean, onClick: () -> Unit) {

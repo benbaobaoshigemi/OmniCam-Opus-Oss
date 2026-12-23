@@ -17,3 +17,7 @@ __pycache__/
 # built straight into the module payload by CMake
 /module/payload/monopan/monopan_helper
 /module/payload/master_color/film_cache/
+
+# staged into system/odm at boot by post-fs-data.sh
+/module/system/odm/etc/camera/CameraHWConfiguration.config
+/module/system/odm/lib64/camera.oemlayer.uilayer.so

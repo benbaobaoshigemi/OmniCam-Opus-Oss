@@ -1,9 +1,46 @@
 #!/system/bin/sh
 
 MODDIR=${0%/*}
+ODM_ROOT=$MODDIR/odm
+if [ ! -d "$ODM_ROOT" ] || [ -L "$ODM_ROOT" ]; then
+    ODM_ROOT=$MODDIR/system/odm
+fi
 
-# Same as post-mount.sh, in case Hybrid Mount registered the overlay after that ran.
-/data/adb/ksud umount remove /odm/lib64 > /dev/null 2>&1 || true
+# Mount reconciliation belongs to post-mount.sh. This service publishes only app payloads.
+wait_for_host_path() {
+    kind=$1
+    path=$2
+    limit=$3
+    while ! test "$kind" "$path"; do
+        [ "$limit" -gt 0 ] || return 1
+        sleep 1
+        limit=$((limit - 1))
+    done
+}
+
+publish_asset() (
+    [ -f "$1" ] || exit 1
+    cmp -s "$1" "$2" && exit 0
+    staging=$(mktemp "$2.omnicam.XXXXXXXX") || exit 1
+    trap 'rm -f "$staging"' EXIT
+    cp "$1" "$staging" && chmod 0644 "$staging" && mv -f "$staging" "$2"
+)
+
+publish_asset_tree() (
+    src=$1 dst=$2
+    [ -d "$src" ] || exit 1
+    mkdir -p "$dst" || exit 1
+    for item in "$src"/*; do
+        [ -e "$item" ] || continue
+        leaf=${item##*/}
+        if [ -d "$item" ]; then
+            publish_asset_tree "$item" "$dst/$leaf" || exit 1
+        else
+            publish_asset "$item" "$dst/$leaf" || exit 1
+        fi
+    done
+)
+
 PREF_DIR=/data/user/0/com.oplus.camera/shared_prefs
 PREF_FILE="$PREF_DIR/override_config_data.xml"
 APP=/data/user/0/com.oplus.camera
@@ -11,10 +48,16 @@ OUT=$APP/files/ricoh_gr/lmt
 GR_AVAILABLE='0.6(14),1(23),2(47),3(70),6(139),10(230)'
 GR_MARKED='1.2173913(28),1.7391304(40)'
 
-until [ -d "$APP" ]; do
-    sleep 1
-done
+install_watermark_assets() (
+    src=$1 target=$2 uid=$3
+    [ -d "$src" ] || exit 0
+    publish_asset_tree "$src" "$target" && chown -R "$uid:$uid" "$target" &&
+        find "$target" -type d -exec chmod 0755 {} \; && restorecon -R "$target"
+)
 
+if ! wait_for_host_path -d "$APP" 120; then
+    printf '%s\n' "service: camera data unavailable; camera-specific initialization skipped" >> "$MODDIR/bind.log"
+else
 APP_UID=$(stat -c %u "$APP")
 mkdir -p "$PREF_DIR"
 chown "$APP_UID:$APP_UID" "$PREF_DIR"
@@ -24,22 +67,28 @@ if [ ! -f "$PREF_FILE" ]; then
     printf '%s\n' '<?xml version="1.0" encoding="utf-8" standalone="yes" ?>' '<map>' '</map>' > "$PREF_FILE"
 fi
 
-set_config() {
-    KEY=$1
-    VALUE=$2
-    if grep -q "name=\"$KEY\"" "$PREF_FILE"; then
-        sed -i "s#<string name=\"$KEY\">[^<]*</string>#<string name=\"$KEY\">$VALUE</string>#" "$PREF_FILE"
+reconcile_camera_string_preference() (
+    key=$1 value=$2
+    entry="<string name=\"$key\">$value</string>"
+    grep -Fq "$entry" "$PREF_FILE" && exit 0
+    staging=$(mktemp "$PREF_FILE.omnicam.XXXXXXXX") || exit 1
+    trap 'rm -f "$staging"' EXIT
+    if grep -Fq "name=\"$key\"" "$PREF_FILE"; then
+        escaped=$(printf '%s' "$key" | sed 's/\./\\./g')
+        sed "s#<string name=\"$escaped\">[^<]*</string>#$entry#" "$PREF_FILE" > "$staging" || exit 1
     else
-        sed -i "/<\/map>/i\    <string name=\"$KEY\">$VALUE</string>" "$PREF_FILE"
+        sed "/<\\/map>/i\\    $entry" "$PREF_FILE" > "$staging" || exit 1
     fi
-}
+    grep -Fq "$entry" "$staging" && chown "$APP_UID:$APP_UID" "$staging" &&
+        chmod 0660 "$staging" && restorecon "$staging" && mv -f "$staging" "$PREF_FILE"
+)
 
-    set_config com.oplus.gr.mode.support 1
-    set_config com.oplus.camera.mode.data.db.version 102
-set_config com.oplus.available.gr.mode.zoomvalues "$GR_AVAILABLE"
-set_config com.oplus.gr.mode.marked.zoomvalues "$GR_MARKED"
-set_config com.oplus.camera.capture.hdr.cap.mode.value 'common,portrait,professional,night,highPixel,xpan,underWater,telephoto,gr,retroCamera'
-set_config com.oplus.camera.preview.hdr.cap.mode.value 'common,professional,night,highPixel,xpan,underWater,telephoto,gr'
+reconcile_camera_string_preference com.oplus.gr.mode.support 1
+reconcile_camera_string_preference com.oplus.camera.mode.data.db.version 102
+reconcile_camera_string_preference com.oplus.available.gr.mode.zoomvalues "$GR_AVAILABLE"
+reconcile_camera_string_preference com.oplus.gr.mode.marked.zoomvalues "$GR_MARKED"
+reconcile_camera_string_preference com.oplus.camera.capture.hdr.cap.mode.value 'common,portrait,professional,night,highPixel,xpan,underWater,telephoto,gr,retroCamera'
+reconcile_camera_string_preference com.oplus.camera.preview.hdr.cap.mode.value 'common,professional,night,highPixel,xpan,underWater,telephoto,gr'
 
 chown "$APP_UID:$APP_UID" "$PREF_FILE"
 chmod 0660 "$PREF_FILE"
@@ -72,26 +121,16 @@ done
 chown -R "$APP_UID:$APP_UID" "$APP/files/ricoh_gr"
 restorecon -R "$APP/files/ricoh_gr"
 
-# Master colour (大师色彩): engine data, scene front stage profiles, look tables (Lumix / film) and the M9 AWB block. Baked tables
-# (files/jiege/mastercolor/live) come from the camera; they are dropped when the module changes so they
-# are rebuilt from the new data. The selected look (written by the hook) survives the refresh.
+# Keep module-owned assets current without removing camera-owned selections, imports or live work.
+# The installed APK owns the runtime fotufilm.bin copy.
 MASTER_COLOR=$APP/files/jiege/mastercolor
-MASTER_COLOR_STAMP=$(grep '^versionCode=' "$MODDIR/module.prop")
-if [ "$(cat "$MASTER_COLOR/stamp" 2>/dev/null)" != "$MASTER_COLOR_STAMP" ] || ! cmp -s "$MODDIR/payload/master_color/hncs_engine.bin" "$MASTER_COLOR/hncs_engine.bin" || ! cmp -s "$MODDIR/payload/master_color/scene.bin" "$MASTER_COLOR/scene.bin" || ! cmp -s "$MODDIR/payload/master_color/fotufilm.bin" "$MASTER_COLOR/fotufilm.bin" || ! cmp -s "$MODDIR/payload/master_color/m9_awb_p3.bin" "$MASTER_COLOR/m9_awb_p3.bin" || ! cmp -s "$MODDIR/payload/master_color/m240_awb.bin" "$MASTER_COLOR/m240_awb.bin" || ! cmp -s "$MODDIR/payload/master_color/m10r_awb.bin" "$MASTER_COLOR/m10r_awb.bin" || ! diff -rq "$MODDIR/payload/master_color/looks" "$MASTER_COLOR/looks" >/dev/null 2>&1; then
-    LOOK=$(cat "$MASTER_COLOR/look" 2>/dev/null)
-    rm -rf "$MASTER_COLOR"
-    mkdir -p "$MASTER_COLOR"
-    cp "$MODDIR/payload/master_color/hncs_engine.bin" "$MASTER_COLOR/hncs_engine.bin"
-    cp "$MODDIR/payload/master_color/scene.bin" "$MASTER_COLOR/scene.bin"
-    cp "$MODDIR/payload/master_color/fotufilm.bin" "$MASTER_COLOR/fotufilm.bin"
-    cp "$MODDIR/payload/master_color/m9_awb_p3.bin" "$MASTER_COLOR/m9_awb_p3.bin"
-    cp "$MODDIR/payload/master_color/m240_awb.bin" "$MASTER_COLOR/m240_awb.bin"
-    cp "$MODDIR/payload/master_color/m10r_awb.bin" "$MASTER_COLOR/m10r_awb.bin"
-    cp -r "$MODDIR/payload/master_color/looks" "$MASTER_COLOR/looks"
-    echo "$MASTER_COLOR_STAMP" > "$MASTER_COLOR/stamp"
-    [ -n "$LOOK" ] && echo "$LOOK" > "$MASTER_COLOR/look"
-fi
-mkdir -p "$MASTER_COLOR/live"
+mkdir -p "$MASTER_COLOR/looks" "$MASTER_COLOR/live"
+for asset in hncs_engine.bin scene.bin m9_awb_p3.bin m240_awb.bin m10r_awb.bin; do
+    publish_asset "$MODDIR/payload/master_color/$asset" "$MASTER_COLOR/$asset" ||
+        printf 'service: master color asset unavailable: %s\n' "$asset" >> "$MODDIR/bind.log"
+done
+publish_asset_tree "$MODDIR/payload/master_color/looks" "$MASTER_COLOR/looks" ||
+    printf '%s\n' "service: master color look catalog incomplete" >> "$MODDIR/bind.log"
 # MonoPan50: the M3 vignette table for the camera, and the grain helper (monopan_helper.cpp), a process of its own that runs
 # the original Monopan library from the payload; the camera hands it jobs through MONOPAN/job.
 MONOPAN=$APP/files/jiege/monopan
@@ -105,13 +144,23 @@ restorecon -R "$MONOPAN"
 # and the library run from a copy in /data/local/tmp.
 MPHELP=/data/local/tmp/monopan
 mkdir -p "$MPHELP"
-for F in monopan_helper libmialgo_monopan.so libmpancxx_sh.so mialgo_monopan_cl.bin; do
-    cmp -s "$MODDIR/payload/monopan/$F" "$MPHELP/$F" || cp "$MODDIR/payload/monopan/$F" "$MPHELP/$F"
-done
-chmod 0755 "$MPHELP/monopan_helper"
-pkill -f monopan_helper 2>/dev/null
-rm -f "$MONOPAN/job/req" "$MONOPAN/job/done"
-LD_LIBRARY_PATH="$MPHELP" nohup "$MPHELP/monopan_helper" "$MPHELP" "$MONOPAN/job" > /dev/null 2>&1 &
+ensure_monopan_helper_running() (
+    for executable in /proc/[0-9]*/exe; do
+        if [ "$(readlink "$executable" 2>/dev/null)" = "$MPHELP/monopan_helper" ]; then
+            # Do not replace code/libraries or discard a job while this instance is processing.
+            if ! cmp -s "$MODDIR/payload/monopan/monopan_helper" "$MPHELP/monopan_helper"; then
+                printf '%s\n' "service: MonoPan helper refresh deferred until next process start" >> "$MODDIR/bind.log"
+            fi
+            exit 0
+        fi
+    done
+    for asset in monopan_helper libmialgo_monopan.so libmpancxx_sh.so mialgo_monopan_cl.bin; do
+        publish_asset "$MODDIR/payload/monopan/$asset" "$MPHELP/$asset" || exit 1
+    done
+    chmod 0755 "$MPHELP/monopan_helper" || exit 1
+    LD_LIBRARY_PATH="$MPHELP" nohup "$MPHELP/monopan_helper" "$MPHELP" "$MONOPAN/job" >/dev/null 2>&1 &
+)
+ensure_monopan_helper_running || printf '%s\n' "service: MonoPan helper start failed" >> "$MODDIR/bind.log"
 # GR watermark fonts: the styles name their fonts by URL, which the camera cannot load. Fonts the
 # gallery already downloaded for its watermark editor are copied where the GR hook finds them
 # (FZLTZCHK is also in the camera's own files/video_watermark).
@@ -127,25 +176,17 @@ restorecon -R "$APP/files/jiege"
 # Stage POP before the gallery wait so camera resources are ready at startup.
 ASSET_DIR="$APP/files/pop_port"
 PLD_APP="$APP/files/odm/etc/camera/pld_watermark"
-set_config com.oplus.feature.retro.camera.support 1
+reconcile_camera_string_preference com.oplus.feature.retro.camera.support 1
 # Flash brightness slider (柔和/反差); the camera drives it through com.oplus.flash.IntensityControl.
-set_config com.oplus.flashlevel.configurable.support 1
-set_config com.oplus.feature.tilt.shift.photo.support 1
-# Tilt-shift: mode_data.db is built once from the feature flags. If it has no tiltShift row yet, drop it once
-# (the marker keeps this to a single time) so the camera recreates it with the tilt-shift flag on.
-TILT_MARK="$MODDIR/tilt_db_reset"
-TILT_DB="$APP/databases/mode_data.db"
-if [ ! -f "$TILT_MARK" ] && [ -f "$TILT_DB" ] && ! grep -aq tiltShift "$TILT_DB"; then
-    am force-stop com.oplus.camera
-    rm -f "$TILT_DB" "$TILT_DB-journal" "$TILT_DB-wal" "$TILT_DB-shm"
-fi
-touch "$TILT_MARK"
+reconcile_camera_string_preference com.oplus.flashlevel.configurable.support 1
+reconcile_camera_string_preference com.oplus.feature.tilt.shift.photo.support 1
+# The camera owns mode_data.db. Preserve it and avoid claiming a migration was completed.
 chown "$APP_UID:$APP_UID" "$PREF_FILE"
 chmod 0660 "$PREF_FILE"
 restorecon "$PREF_FILE" 2>/dev/null || true
 mkdir -p "$ASSET_DIR/setting_Retro" "$ASSET_DIR/meishe_lut" "$ASSET_DIR/pld_watermark" "$ASSET_DIR/apk_resources/json" "$ASSET_DIR/apk_resources/img" "$PLD_APP"
-cp -f "$MODDIR/payload/setting_Retro/"* "$ASSET_DIR/setting_Retro/"
-cp -f "$MODDIR/payload/meishe_lut/"* "$ASSET_DIR/meishe_lut/"
+cp -f "$ODM_ROOT/etc/camera/basictone/setting_Retro/"* "$ASSET_DIR/setting_Retro/"
+cp -f "$ODM_ROOT/etc/camera/meishe_lut/"* "$ASSET_DIR/meishe_lut/"
 cp -a "$MODDIR/payload/pld_watermark/." "$ASSET_DIR/pld_watermark/"
 cp -a "$MODDIR/payload/pld_watermark/." "$PLD_APP/"
 cp -a "$MODDIR/payload/apk_resources/." "$ASSET_DIR/apk_resources/"
@@ -158,7 +199,6 @@ restorecon -R "$ASSET_DIR" "$APP/files/odm" 2>/dev/null || true
 # "enabled" marker while the switch is on and unlock25mp.cpp redirects reads to these copies.
 UNLOCK_DIR="$APP/files/jiege/unlock25mp"
 mkdir -p "$UNLOCK_DIR"
-rm -f "$UNLOCK_DIR"/live50*  # staged by 1.3.0-1.3.5 (live 50MP, removed)
 cp -f "$MODDIR/payload/unlock25mp/"* "$UNLOCK_DIR/"
 chown -R "$APP_UID:$APP_UID" "$UNLOCK_DIR"
 chmod 0771 "$UNLOCK_DIR"
@@ -175,10 +215,44 @@ find "$FACE_DIR" -type d -exec chmod 0771 {} \;
 find "$FACE_DIR" -type f -exec chmod 0644 {} \;
 restorecon -R "$FACE_DIR" 2>/dev/null || true
 
-GALLERY=/data/user/0/com.coloros.gallery3d
-until [ -d "$GALLERY" ]; do
-    sleep 1
+CAM_ML="$APP/files/mode_limit_watermark"
+mkdir -p "$CAM_ML"
+for i in 1 2 3 4 5; do
+    ID="gr_style_${i}"
+    NAME="gr_style_${i}.json"
+    JSON="$MODDIR/payload/watermark_master_styles/$NAME"
+    if [ -f "$JSON" ]; then
+        mkdir -p "$CAM_ML/$ID"
+        publish_asset "$JSON" "$CAM_ML/$ID/$NAME"
+        publish_asset "$JSON" "$CAM_ML/$NAME"
+        if [ -d "$MODDIR/payload/watermark_drawables" ]; then
+            cp -f "$MODDIR/payload/watermark_drawables/"*.webp "$CAM_ML/$ID/" 2>/dev/null || true
+        fi
+    fi
 done
+if [ -d "$MODDIR/payload/watermark_drawables" ]; then
+    cp -f "$MODDIR/payload/watermark_drawables/"*.webp "$CAM_ML/" 2>/dev/null || true
+fi
+CAM_MORE="$APP/files/jiege/more_series"
+mkdir -p "$CAM_MORE"
+cp -f "$MODDIR/payload/more_series/"background_*.jpg "$MODDIR/payload/more_series/board_inner.png" "$CAM_MORE/"
+chown -R "$APP_UID:$APP_UID" "$APP/files/jiege"
+chmod 0755 "$CAM_MORE"
+chmod 0644 "$CAM_MORE"/*
+restorecon -R "$CAM_MORE"
+chown -R "$APP_UID:$APP_UID" "$CAM_ML"
+find "$CAM_ML" -type f -exec chmod 0644 {} \;
+find "$CAM_ML" -type d -exec chmod 0755 {} \;
+restorecon -R "$CAM_ML"
+install_watermark_assets "$MODDIR/payload/phocus_watermark" "$APP/files/jiege/phocus" "$APP_UID"
+install_watermark_assets "$MODDIR/payload/leica_watermark" "$APP/files/jiege/leica" "$APP_UID"
+fi
+
+GALLERY=/data/user/0/com.coloros.gallery3d
+if ! wait_for_host_path -d "$GALLERY" 120; then
+    printf '%s\n' "service: gallery data unavailable; gallery initialization skipped" >> "$MODDIR/bind.log"
+    exit 0
+fi
 GALLERY_UID=$(stat -c %u "$GALLERY")
 GALLERY_PREF="$GALLERY/shared_prefs/business_featureSwitch_config.xml"
 WAIT=0
@@ -202,24 +276,6 @@ cp "$MODDIR/payload/watermark_master_styles/"*.json "$STYLE_OUT/"
 if [ -d "$MODDIR/payload/watermark_drawables" ]; then
     cp "$MODDIR/payload/watermark_drawables/"*.webp "$STYLE_OUT/" 2>/dev/null || true
 fi
-CAM_ML="$APP/files/mode_limit_watermark"
-mkdir -p "$CAM_ML"
-for i in 1 2 3 4 5; do
-    ID="gr_style_${i}"
-    NAME="gr_style_${i}.json"
-    JSON="$MODDIR/payload/watermark_master_styles/$NAME"
-    if [ -f "$JSON" ]; then
-        mkdir -p "$CAM_ML/$ID"
-        cp -f "$JSON" "$CAM_ML/$ID/$NAME"
-        cp -f "$JSON" "$CAM_ML/$NAME"
-        if [ -d "$MODDIR/payload/watermark_drawables" ]; then
-            cp -f "$MODDIR/payload/watermark_drawables/"*.webp "$CAM_ML/$ID/" 2>/dev/null || true
-        fi
-    fi
-done
-if [ -d "$MODDIR/payload/watermark_drawables" ]; then
-    cp -f "$MODDIR/payload/watermark_drawables/"*.webp "$CAM_ML/" 2>/dev/null || true
-fi
 chown -R "$GALLERY_UID:$GALLERY_UID" "$STYLE_OUT"
 chmod 0644 "$STYLE_OUT"/*
 restorecon -R "$STYLE_OUT"
@@ -231,51 +287,16 @@ chown -R "$GALLERY_UID:$GALLERY_UID" "$MORE_OUT"
 chmod 0755 "$MORE_OUT"
 chmod 0644 "$MORE_OUT"/*
 restorecon -R "$MORE_OUT"
-CAM_MORE="$APP/files/jiege/more_series"
-mkdir -p "$CAM_MORE"
-cp -f "$MODDIR/payload/more_series/"background_*.jpg "$MODDIR/payload/more_series/board_inner.png" "$CAM_MORE/"
-chown -R "$APP_UID:$APP_UID" "$APP/files/jiege"
-chmod 0755 "$CAM_MORE"
-chmod 0644 "$CAM_MORE"/*
-restorecon -R "$CAM_MORE"
-for PHOCUS_OUT in "$GALLERY/files/watermark_master/phocus:$GALLERY_UID" "$APP/files/jiege/phocus:$APP_UID"; do
-    DIR="${PHOCUS_OUT%:*}"
-    OWNER="${PHOCUS_OUT##*:}"
-    if [ -d "$MODDIR/payload/phocus_watermark" ]; then
-        mkdir -p "$DIR/fonts" "$DIR/overlays"
-        cp -f "$MODDIR/payload/phocus_watermark/fonts/"* "$DIR/fonts/"
-        cp -f "$MODDIR/payload/phocus_watermark/overlays/"* "$DIR/overlays/"
-        chown -R "$OWNER:$OWNER" "$DIR"
-        find "$DIR" -type d -exec chmod 0755 {} \;
-        find "$DIR" -type f -exec chmod 0644 {} \;
-        restorecon -R "$DIR"
-    fi
-done
+install_watermark_assets "$MODDIR/payload/phocus_watermark" "$GALLERY/files/watermark_master/phocus" "$GALLERY_UID"
 LEICA_OUT="$GALLERY/files/watermark_master/leica_series"
 mkdir -p "$LEICA_OUT"
 cp -f "$MODDIR/payload/leica_series/"* "$LEICA_OUT/"
-for CACHED_LEICA in "$GALLERY/files/watermark_master/personalize_leica_"*.json; do
-    [ -f "$CACHED_LEICA" ] || continue
-    if ! grep -q '"paint"' "$CACHED_LEICA" 2>/dev/null; then
-        rm -f "$CACHED_LEICA"
-    fi
-done
+# The gallery owns its personalized JSON files; do not delete them during staging.
 chown -R "$GALLERY_UID:$GALLERY_UID" "$LEICA_OUT"
 chmod 0755 "$LEICA_OUT"
 chmod 0644 "$LEICA_OUT"/*
 restorecon -R "$LEICA_OUT"
-for LEICA_ASSET_OUT in "$GALLERY/files/watermark_master/leica:$GALLERY_UID" "$APP/files/jiege/leica:$APP_UID"; do
-    DIR="${LEICA_ASSET_OUT%:*}"
-    OWNER="${LEICA_ASSET_OUT##*:}"
-    if [ -d "$MODDIR/payload/leica_watermark" ]; then
-        mkdir -p "$DIR"
-        cp -a "$MODDIR/payload/leica_watermark/." "$DIR/"
-        chown -R "$OWNER:$OWNER" "$DIR"
-        find "$DIR" -type d -exec chmod 0755 {} \;
-        find "$DIR" -type f -exec chmod 0644 {} \;
-        restorecon -R "$DIR"
-    fi
-done
+install_watermark_assets "$MODDIR/payload/leica_watermark" "$GALLERY/files/watermark_master/leica" "$GALLERY_UID"
 LOGO_OUT="$GALLERY/files/earth_explorer"
 mkdir -p "$LOGO_OUT"
 cp -f "$MODDIR/payload/earth_explorer/"*.png "$LOGO_OUT/"
@@ -283,7 +304,3 @@ chown -R "$GALLERY_UID:$GALLERY_UID" "$LOGO_OUT"
 chmod 0755 "$LOGO_OUT"
 chmod 0644 "$LOGO_OUT"/*
 restorecon -R "$LOGO_OUT"
-chown -R "$APP_UID:$APP_UID" "$CAM_ML"
-find "$CAM_ML" -type f -exec chmod 0644 {} \;
-find "$CAM_ML" -type d -exec chmod 0755 {} \;
-restorecon -R "$CAM_ML"

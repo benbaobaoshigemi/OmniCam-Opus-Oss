@@ -898,7 +898,7 @@ public final class FilmStyle extends MasterStyle {
         "均匀预曝底片，抬亮暗部并柔化反差");
 
     FilmStyle() {
-        super(3, "胶片", "胶片模拟");
+        super(MasterStyles.STYLE_FILM, "胶片", "胶片模拟");
     }
 
     private static String[] summaries() {

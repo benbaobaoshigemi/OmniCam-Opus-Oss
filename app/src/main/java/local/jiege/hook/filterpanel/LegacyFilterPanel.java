@@ -26,6 +26,7 @@ import local.jiege.hook.filters.FilterEntry;
 import local.jiege.hook.filters.FilterScope;
 import local.jiege.hook.filters.CameraFilterPresets;
 import local.jiege.settings.ModuleSettings;
+import local.jiege.hook.masterfilter.MasterLookPager;
 
 /**
  * A swipe up (default) or a long press on the right-hand enter button, as set in the settings app
@@ -81,8 +82,16 @@ public final class LegacyFilterPanel {
     private static final String FILTER_MENU = "pref_filter_menu";
     /** The presenter whose strip is open from a long press, or null. */
     private static Object open;
+
+    public static boolean isOpenFor(Object presenter) {
+        return open == presenter;
+    }
+
     private static boolean openMaster;
     private static FilterChoices masterPages;
+    private static MasterLookPager masterPager;
+    private static volatile boolean reversed;
+    private static volatile LookStripRenderer renderer;
     private static boolean savedPaletteList;
     /** True while the long press runs the filter entry's tap. */
     private static boolean opening;
@@ -162,7 +171,7 @@ public final class LegacyFilterPanel {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 View button = (View) param.thisObject;
                 if (button.getId() <= 0 || !"camera_menu_right_enter_button".equals(button.getResources().getResourceEntryName(button.getId()))) return;
-                button.setOnLongClickListener(view -> trigger() == ModuleSettings.FILTER_PANEL_LONG_PRESS && open(view));
+                button.setOnLongClickListener(view -> trigger() == ModuleSettings.FILTER_PANEL_LONG_PRESS && open(view, false));
                 button.setOnTouchListener(new SwipeUp());
             }
         });
@@ -195,7 +204,7 @@ public final class LegacyFilterPanel {
                 case android.view.MotionEvent.ACTION_MOVE:
                     if (opened) return true;
                     if (towardTop(button, event.getRawX() - downX, event.getRawY() - downY) < SWIPE_UP_DP * button.getResources().getDisplayMetrics().density) return false;
-                    if (trigger() != ModuleSettings.FILTER_PANEL_SWIPE_UP || !open(button)) return false;
+                    if (trigger() != ModuleSettings.FILTER_PANEL_SWIPE_UP || !open(button, true)) return false;
                     opened = true;
                     android.view.MotionEvent cancel = android.view.MotionEvent.obtain(event);
                     cancel.setAction(android.view.MotionEvent.ACTION_CANCEL);
@@ -219,7 +228,7 @@ public final class LegacyFilterPanel {
         }
     }
 
-    private static boolean open(View button) {
+    private static boolean open(View button, boolean swipe) {
         try {
             Activity activity = activityOf(button.getContext());
             Object presenter = of(presenters, activity);
@@ -228,6 +237,9 @@ public final class LegacyFilterPanel {
             if (presenter == null) return false;
             Symbols symbols = Symbols.get();
             boolean master = MASTER.equals(symbols.get("FeaturePresenter.modeName", presenter));
+            // Consume this swipe so lifting the finger cannot turn it into a card tap.
+            if (swipe && master && Settings.get(ModuleSettings.MASTER_IMMERSIVE)
+                    && !MasterLookPager.usesNativeFilters(Settings.getInt(ModuleSettings.MASTER_LOOK))) return true;
             // The beauty menu object of an earlier mode may outlive that mode: the path follows the mode.
             if (master) beautyUi = null;
             if (master ? effectPanel == null : beautyUi == null) {
@@ -248,6 +260,9 @@ public final class LegacyFilterPanel {
 
     private static boolean show(Symbols symbols, Activity activity, Object presenter, Object beautyUi, boolean master) throws Throwable {
         if (open == null) savedPaletteList = (Boolean) symbols.get("FilterPresenter.paletteList", presenter);
+        masterPager = master ? MasterLookPager.strip(presenter) : null;
+        if (masterPager != null && masterPager.looks() != null)
+            renderer = new LookStripRenderer(masterPager.looks(), masterPager.position());
         open = presenter;
         openMaster = master;
         masterPages = null;
@@ -336,19 +351,35 @@ public final class LegacyFilterPanel {
      * the SDK's draw). The list itself stays whole: the renderer keys its per-item caches and the
      * corner radius on it, and redraws everything whenever its content changes.
      */
+    private static native void nativeResetPlainPreviewAtlas();
+    private static native int nativeGradePlainPreviewAtlas(int texture);
+
     private static void hookDrawWindow(final Symbols symbols, ClassLoader classLoader) {
+        LookStripRenderer.install(classLoader, () -> renderer);
+        XposedBridge.hookAllMethods(XposedHelpers.findClass("com.oplus.camera.filter.FilterMenuCanvas2D", classLoader),
+            "draw2DTextureRealTime", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    MasterLookPager pager = masterPager;
+                    if (!openMaster || pager == null || pager.looks() != null || renderer != null
+                            || param.args.length != 3 || !(param.args[0] instanceof Integer texture)) return;
+                    param.args[0] = nativeGradePlainPreviewAtlas(texture);
+                }
+            });
         final int[] window = new int[2];
         final ThreadLocal<int[]> pending = new ThreadLocal<>();
         XposedBridge.hookAllMethods(XposedHelpers.findClass("com.oplus.ocs.camera.ipusdk.processunit.filter.vendorsdk.meicam.MeisheFilterSdk", classLoader),
             "drawFiltersFrame", new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    nativeResetPlainPreviewAtlas();
                     Object presenter = open;
                     if (presenter == null || param.args.length < 5 || !(param.args[0] instanceof List) || !(param.args[4] instanceof Float)) return;
                     try {
                         int size = ((List<?>) param.args[0]).size();
-                        if (size <= 2 * DRAWN_AROUND_CENTRE + 1) return;
+                        if (renderer == null && size <= 2 * DRAWN_AROUND_CENTRE + 1) return;
                         Object strip = symbols.get("FilterMenu.strip", menuOf(symbols, presenter));
                         int centre = Math.max(0, Math.min(size - 1, (Integer) symbols.call("FilterStrip.indexAt", strip, param.args[4])));
+                        LookStripRenderer look = renderer;
+                        if (look != null) look.centre(centre);
                         window[0] = Math.max(0, centre - DRAWN_AROUND_CENTRE);
                         window[1] = Math.min(size - 1, centre + DRAWN_AROUND_CENTRE);
                         pending.set(window);
@@ -366,9 +397,26 @@ public final class LegacyFilterPanel {
             // drawFiltersFrame(items, in, out, width, height, padding, start, end, is2d); the 8-argument one calls it
             if (!"drawFiltersFrame".equals(method.getName()) || types.length != 9) continue;
             XposedBridge.hookMethod(method, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    LookStripRenderer look = renderer;
+                    if (look != null && look.draw(param.args)) {
+                        param.setResult(null);
+                        return;
+                    }
                     int[] range = pending.get();
                     if (range == null) return;
+                    // Only "default" stays live outside Meishe's window. Equal endpoints
+                    // request the whole list, so draw the smallest two-item edge range.
+                    MasterLookPager pager = masterPager;
+                    if (openMaster && pager != null && pager.looks() == null) {
+                        int last = ((List<?>) param.args[0]).size() - 1;
+                        if (reversed ? range[1] < last : range[0] > 0) {
+                            Object[] fixed = param.args.clone();
+                            fixed[6] = reversed ? last - 1 : 0;
+                            fixed[7] = reversed ? last : 1;
+                            XposedBridge.invokeOriginalMethod(method, param.thisObject, fixed);
+                        }
+                    }
                     param.args[6] = range[0];
                     param.args[7] = range[1];
                 }
@@ -421,6 +469,9 @@ public final class LegacyFilterPanel {
         } catch (Throwable error) {
             Log.e(TAG, "strip close failed", error);
         }
+        if (renderer != null) renderer.close();
+        renderer = null;
+        masterPager = null;
         open = null;
         masterPages = null;
         pendingPage = -1;
@@ -440,7 +491,26 @@ public final class LegacyFilterPanel {
     }
 
     /** The strip items: one per page. */
+    public static Object masterPresenter(Activity activity) {
+        return masterMode(activity) ? of(presenters, activity) : null;
+    }
+
     private static void hookItems(final Symbols symbols, ClassLoader classLoader) {
+        // A filter other than "default" in slot zero makes the stock canvas assume RTL.
+        XposedBridge.hookAllMethods(XposedHelpers.findClass("com.oplus.camera.filter.FilterMenuCanvas2D", classLoader),
+                "getDefaultDrawingItem", new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                MasterLookPager pager = masterPager;
+                if (!openMaster || pager == null || pager.size() < 2) return;
+                Object model = param.args[0];
+                int first = reversed ? pager.size() - 1 : 0;
+                int next = reversed ? first - 1 : 1;
+                android.graphics.Rect[] rects = (android.graphics.Rect[]) param.args[1];
+                rects[0] = (android.graphics.Rect) XposedHelpers.callMethod(model, "getDrawingValue", first, "drawing_item_rect");
+                rects[1] = (android.graphics.Rect) XposedHelpers.callMethod(model, "getDrawingValue", next, "drawing_item_rect");
+                param.setResult(rects[0].left == rects[1].left ? rects[0].bottom < rects[1].top : rects[0].right < rects[1].left);
+            }
+        });
         XposedBridge.hookAllMethods(XposedHelpers.findClass("com.oplus.camera.filter.FilterHelper", classLoader), "setImageResourceHorizontal", new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 Object presenter = open;
@@ -457,7 +527,8 @@ public final class LegacyFilterPanel {
                     if (openMaster) {
                         pages = presetItems(symbols, presenter, items, classLoader);
                         // the stock list arrives reversed where the strip runs right to left
-                        if (Boolean.TRUE.equals(param.args[listArg - 1])) Collections.reverse(pages);
+                        reversed = Boolean.TRUE.equals(param.args[listArg - 1]);
+                        if (reversed) Collections.reverse(pages);
                     } else {
                         pages = new ArrayList<>(items);
                     }
@@ -474,8 +545,22 @@ public final class LegacyFilterPanel {
     /** One item per preset page: custom presets by preset name, built-in ones as the filter's strip item. */
     private static ArrayList<Object> presetItems(Symbols symbols, Object presenter, List<?> filterItems, ClassLoader classLoader) throws Throwable {
         ownItems.clear();
+        if (masterPager != null && masterPager.looks() != null) {
+            ArrayList<Object> result = new ArrayList<>();
+            for (String label : masterPager.looks().getLabels()) {
+                Object bean = item(classLoader, LookStripRenderer.PREFIX + result.size(), label);
+                ownItems.add(bean);
+                result.add(bean);
+            }
+            return result;
+        }
         int total = (Integer) symbols.call("FilterPresenter.styleCount", presenter);
         masterPages = CameraFilterPresets.choices(total);
+        if (masterPager != null) {
+            List<FilterChoice> visible = new ArrayList<>();
+            for (int i = 0; i < masterPager.size(); i++) visible.add(masterPages.at(masterPager.cameraIndex(i)));
+            masterPages = new FilterChoices(visible);
+        }
         Map<String, Object> byType = new HashMap<>();
         for (Object item : filterItems) byType.put((String) XposedHelpers.getObjectField(item, "mType"), item);
         ArrayList<Object> pages = new ArrayList<>(total);
@@ -532,7 +617,7 @@ public final class LegacyFilterPanel {
                 Object presenter = open;
                 if (presenter == null) return;
                 int page = (Integer) param.args[0];
-                param.setResult(page >= 0 && page < (Integer) symbols.call("FilterPresenter.styleCount", presenter));
+                param.setResult(page >= 0 && page < (masterPager != null ? masterPager.size() : (Integer) symbols.call("FilterPresenter.styleCount", presenter)));
             }
         });
         XposedBridge.hookMethod(symbols.method("FilterStripHost.select"), new XC_MethodHook() {
@@ -559,6 +644,7 @@ public final class LegacyFilterPanel {
 
     /** The current page; read with the palette answering as it is (styleCurrent asks it). */
     private static int currentPage(Symbols symbols, Object presenter) throws Throwable {
+        if (masterPager != null) return masterPager.position();
         boolean forced = stripOnly;
         stripOnly = false;
         try {
@@ -578,14 +664,14 @@ public final class LegacyFilterPanel {
             return;
         }
         int total = (Integer) symbols.call("FilterPresenter.styleCount", presenter);
-        int cameraIndex = openMaster && masterPages != null ? masterPages.at(page).cameraIndex : page;
+        if (masterPager != null && !masterPager.select(page)) return;
+        int cameraIndex = masterPager != null ? masterPager.cameraIndex(page)
+                : openMaster && masterPages != null ? masterPages.at(page).cameraIndex : page;
         if (!Boolean.TRUE.equals(symbols.call("FilterPresenter.clampStyle", presenter, cameraIndex, total))) return;
         Object request = symbols.call("FilterPresenter.previewRequest", presenter);
         XposedHelpers.callMethod(request, "beginPresetSwitch");
         int target = (Integer) symbols.get("FilterPresenter.styleTarget", presenter);
-        symbols.call("FilterPresenter.storeStyle", presenter, target);
-        symbols.call("FilterPresenter.applyFilter", presenter, symbols.call("FilterPresenter.styleFilter", presenter));
-        symbols.call("FilterPresenter.syncPalette", presenter);
+        MasterLookPager.applyPreset(presenter, target);
         query(symbols, presenter, "onFilterScrolling", Boolean.FALSE);
         XposedHelpers.callMethod(request, "markPresetSwitchReady");
         symbols.call("StylePager.sync", symbols.get("FilterPresenter.pager", presenter), 1, target, total, Boolean.TRUE);

@@ -15,6 +15,7 @@ public final class FilterEntry {
         X10_PORT,
         /** LUT the user imported in the settings app (MasterConfig), synced to the camera's data. */
         IMPORTED,
+        ENGINE,
     }
 
     /**
@@ -22,6 +23,16 @@ public final class FilterEntry {
      * Stock filters are PRESET and get no label card.
      */
     public enum Category {
+        SIGMA_FP("Adobe", "SIGMA"),
+        OM_1_II("Adobe", "OM SYSTEM"),
+        SONY_A7_IV("Adobe", "SONY"),
+        NIKON_Z8("尼康云创", "Nikon"),
+        ARRI_C3("ARRI LogC3", "ARRI"),
+        ARRI_C4("ARRI LogC4", "ARRI"),
+        APPLE_LOG("Apple Log", "Apple"),
+        APPLE_LOG_2("Apple Log 2", "Apple"),
+        D_LOG("DJI D-Log", "DJI"),
+        L_LOG("Leica L-Log", "Leica"),
         PRESET("预置滤镜", null),
         CLASSIC("旧版经典", "旧版经典"),
         FUJI("富士滤镜", "富士滤镜"),

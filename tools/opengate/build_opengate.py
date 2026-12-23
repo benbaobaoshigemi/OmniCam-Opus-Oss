@@ -12,7 +12,7 @@ stock tuning files of the current ROM (refs.STOCK_ODM):
            feature1 values no usecase 2 / usecase 0 request of that node uses, then referenced.
 
 The menu (camera_unit_feature_config.protobuf) and the 17-item master.video.feature.list in
-oplus_camera_config are shipped in module/payload.
+oplus_camera_config are shipped in module/system/odm/etc/camera/config.
 
 Run: python tools/opengate/build_opengate.py
 """
@@ -124,7 +124,7 @@ def main() -> None:
         data = (refs.STOCK_ODM / f"odm/lib64/camera/com.qti.tuned.lighthouse{lens}.bin").read_bytes()
         out, log = graft(lens, data)
         print(lens, *log, sep="\n  ")
-        rel = f"module/payload/isp/com.qti.tuned.lighthouse{lens}.bin"
+        rel = f"module/system/odm/lib64/camera/com.qti.tuned.lighthouse{lens}.bin"
         (PROJECT / rel).write_bytes(out)
         print(hashlib.sha1(out).hexdigest()[:8], rel)
 

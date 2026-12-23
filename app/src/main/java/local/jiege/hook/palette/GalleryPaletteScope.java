@@ -5,27 +5,16 @@ import android.content.Intent;
 import android.net.Uri;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedHelpers;
-import java.lang.reflect.Field;
-import java.lang.reflect.InvocationHandler;
-import java.lang.reflect.Proxy;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import local.jiege.hook.common.Log;
-import local.jiege.hook.common.Symbols;
 import local.jiege.hook.softlight.SoftLight;
 
 /**
- * Gallery process: which photos the photo editor opens in palette mode.
+ * Gallery process: the editor's handling of master photos. The palette editor itself is the ROM's.
  *
- * The gallery decides palette mode once for the whole app (isColorPaletteMode, a lazy value), and the
- * mode decides how a camera photo's filter is re-rendered from its src.image: palette mode runs a
- * palette stage (BasicTone with the palette sliders) before the filter stage, the filter mode runs the
- * filter stage alone. Palette mode goes to master photos, palette captures (filter.info version 5 or
- * later, isPalette or paletteAlgoUsed set) and images without filter.info; the camera's other filter
- * photos keep the stock filter editor. For a master photo the stage is skipped while the sliders are
- * untouched (the gallery's own pass-through), and its HDR transform data is withheld from the stage
- * (GalleryColorPalette).
+ * A master photo's src.image already carries the style's tone, so the palette stage is skipped while
+ * the sliders are untouched (the gallery's own pass-through), the recorded filter name is answered with
+ * the master group's name, and its HDR transform data is withheld from the stage (GalleryColorPalette).
  */
 final class GalleryPaletteScope {
     private static final String TAG = "GalleryPaletteScope";
@@ -34,41 +23,23 @@ final class GalleryPaletteScope {
     private static final String CONTAINER = "com.oplus.gallery.foundation.fileaccess.extension.FileExtendedContainer";
     private static final String OPEN_MODE = "com.oplus.gallery.foundation.fileaccess.extension.OpenFileMode";
     private static final String FILTER_INFO = "filter.info";
-    // filter.info layout (little endian): version float at 0; from version 5, isPalette at 140 and paletteAlgoUsed at 144.
-    private static final int IS_PALETTE = 140;
-    private static final int PALETTE_ALGO_USED = 144;
     // filter.info: the recorded filter name, a NUL-terminated string of up to 100 bytes at offset 28.
     private static final int FILTER_NAME = 28;
     private static final int FILTER_NAME_LENGTH = 100;
     private static final String CAPTURE_MODE = "capture.mode";
     private static final ThreadLocal<Boolean> READING_MODE = new ThreadLocal<>();
 
-    private static volatile boolean photoPalette = true;
     private static volatile boolean masterPhoto;
 
     private GalleryPaletteScope() {}
 
     static void install(ClassLoader classLoader) {
         try {
-            Symbols symbols = Symbols.get();
-            if (!symbols.has("ColorPaletteMode.lazy")) {
-                Log.i(TAG, "palette mode symbol missing");
-                return;
-            }
-            Field field = symbols.field("ColorPaletteMode.lazy");
-            Object base = field.get(null);
-            Class<?> lazy = field.getType();
-            InvocationHandler handler = (proxy, method, args) -> {
-                Object value = method.invoke(base, args);
-                if ("getValue".equals(method.getName())) return Boolean.TRUE.equals(value) && photoPalette;
-                return value;
-            };
-            field.set(null, Proxy.newProxyInstance(lazy.getClassLoader(), new Class<?>[] {lazy}, handler));
             XposedHelpers.findAndHookMethod(EDITOR, classLoader, "onCreate", android.os.Bundle.class, new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     Activity activity = (Activity) param.thisObject;
                     masterPhoto = false;
-                    photoPalette = paletteCapture(activity, editedImage(activity.getIntent()), classLoader);
+                    readCapture(activity, editedImage(activity.getIntent()), classLoader);
                 }
             });
             XposedHelpers.findAndHookMethod(PALETTE_PARAMETER, classLoader, "shouldPassThroughAsOriginal", new XC_MethodHook() {
@@ -111,23 +82,18 @@ final class GalleryPaletteScope {
         return intent.getData();
     }
 
-    private static boolean paletteCapture(Activity activity, Uri uri, ClassLoader classLoader) {
-        if (uri == null) return true;
+    private static void readCapture(Activity activity, Uri uri, ClassLoader classLoader) {
+        if (uri == null) return;
         Object container = null;
         try {
             container = XposedHelpers.newInstance(XposedHelpers.findClass(CONTAINER, classLoader));
             Object read = XposedHelpers.getStaticObjectField(XposedHelpers.findClass(OPEN_MODE, classLoader), "MODE_READ");
-            if (!(Boolean) XposedHelpers.callMethod(container, "setDataSource", activity, uri, read)) return true;
-            byte[] info = (byte[]) XposedHelpers.callMethod(container, "getExtensionData", FILTER_INFO);
+            if (!(Boolean) XposedHelpers.callMethod(container, "setDataSource", activity, uri, read)) return;
             byte[] mode = (byte[]) XposedHelpers.callMethod(container, "getExtensionData", "capture.mode");
             masterPhoto = masterCapture(mode);
             SoftLight.galleryPhoto(activity, uri, masterPhoto);
-            boolean palette = info == null || paletteSemantics(info) || masterPhoto;
-            Log.i(TAG, "editing " + uri + ": " + (palette ? "palette" : "filter") + " mode");
-            return palette;
         } catch (Throwable error) {
-            Log.e(TAG, "filter.info read failed for " + uri, error);
-            return true;
+            Log.e(TAG, "capture.mode read failed for " + uri, error);
         } finally {
             if (container != null) {
                 try {
@@ -178,11 +144,5 @@ final class GalleryPaletteScope {
         if (variant >= 0) stem = stem.substring(0, variant);
         String candidate = stem + "_master.bin";
         return types.contains(candidate) ? candidate : null;
-    }
-
-    private static boolean paletteSemantics(byte[] info) {
-        ByteBuffer buffer = ByteBuffer.wrap(info).order(ByteOrder.LITTLE_ENDIAN);
-        if (info.length < PALETTE_ALGO_USED + 4 || buffer.getFloat(0) < 5.0f) return false;
-        return buffer.getInt(IS_PALETTE) == 1 || buffer.getInt(PALETTE_ALGO_USED) == 1;
     }
 }

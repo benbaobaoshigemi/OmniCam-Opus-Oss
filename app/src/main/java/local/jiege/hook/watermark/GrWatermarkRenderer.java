@@ -77,17 +77,18 @@ final class GrWatermarkRenderer {
     }
 
     private static String styleFor(Object stockResult, Symbols symbols, ClassLoader classLoader) {
+        String selected = WatermarkHooks.selectedGrStyle();
+        if (selected != null && selected.startsWith("gr_")) return selected;
+        try {
+            Object stored = DataStore.get(symbols, classLoader,
+                DataStore.key(symbols, "Keys.styleId", "pref_ai_master_watermark_mode_limit_style_id"), DEFAULT_STYLE);
+            if (stored instanceof String && ((String) stored).startsWith("gr_")) return (String) stored;
+        } catch (Throwable ignored) {
+        }
         if (stockResult instanceof JSONObject && ((JSONObject) stockResult).optString("styleId").startsWith("gr_")) {
             return ((JSONObject) stockResult).optString("styleId");
         }
-        String style = WatermarkHooks.grStyle();
-        try {
-            Object stored = DataStore.get(symbols, classLoader,
-                DataStore.key(symbols, "Keys.styleId", "pref_ai_master_watermark_mode_limit_style_id"), style);
-            if (stored instanceof String && ((String) stored).startsWith("gr_")) style = (String) stored;
-        } catch (Throwable ignored) {
-        }
-        return style;
+        return DEFAULT_STYLE;
     }
 
     /**
@@ -207,10 +208,19 @@ final class GrWatermarkRenderer {
     }
 
     private static Bitmap decodeLogo(String name) {
-        String file = name.endsWith(".webp") ? name : name + ".webp";
-        for (String directory : new String[] {MODE_LIMIT_DIR, MODE_LIMIT_DIR + "/" + DEFAULT_STYLE, GALLERY_STYLE_DIR}) {
-            File candidate = new File(directory, file);
-            if (candidate.isFile()) return BitmapFactory.decodeFile(candidate.getAbsolutePath());
+        boolean hasExt = name.endsWith(".webp") || name.endsWith(".png");
+        String[] files = hasExt ? new String[] {name} : new String[] {name + ".webp", name + ".png"};
+        String[] dirs = {
+            MODE_LIMIT_DIR + "/" + WatermarkHooks.grStyle(),
+            MODE_LIMIT_DIR,
+            MODE_LIMIT_DIR + "/" + DEFAULT_STYLE,
+            GALLERY_STYLE_DIR,
+        };
+        for (String directory : dirs) {
+            for (String file : files) {
+                File candidate = new File(directory, file);
+                if (candidate.isFile()) return BitmapFactory.decodeFile(candidate.getAbsolutePath());
+            }
         }
         return null;
     }

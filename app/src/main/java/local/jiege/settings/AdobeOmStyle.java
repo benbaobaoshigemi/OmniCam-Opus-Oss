@@ -13,7 +13,7 @@ final class AdobeOmStyle extends MasterStyle {
     private static final Choice STYLE = new Choice("奥之心色彩", "master_look_adobe_om", ADOBE_OM_IDS, ADOBE_OM_LABELS, null, ALWAYS);
 
     AdobeOmStyle() {
-        super(14, "奥之心", "Adobe Camera Raw 奥之心 OM-1 II 色彩模式");
+        super(MasterStyles.STYLE_ADOBE_OM, "奥之心", "Adobe Camera Raw 奥之心 OM-1 II 色彩模式");
     }
 
     @Override public Choice[] choices() {

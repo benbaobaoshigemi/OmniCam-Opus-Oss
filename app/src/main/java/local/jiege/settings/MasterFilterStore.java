@@ -82,8 +82,14 @@ public final class MasterFilterStore {
     }
 
     private final File dir;
+    private final java.util.function.Supplier<List<FilterEntry>> engineFilters;
 
     public MasterFilterStore(File dir) {
+        this(dir, java.util.Collections::emptyList);
+    }
+
+    public MasterFilterStore(File dir, java.util.function.Supplier<List<FilterEntry>> engineFilters) {
+        this.engineFilters = engineFilters;
         this.dir = dir;
     }
 
@@ -144,7 +150,8 @@ public final class MasterFilterStore {
     /** The master list as the camera will show it next start: visible first, then hidden. */
     public synchronized List<Row> rows() {
         MasterConfig config = config();
-        FilterCore.configure(config);
+        List<FilterEntry> filters = engineFilters.get();
+        FilterCore.configure(config, false, filters);
         FilterCore catalog = FilterCore.get(FilterScope.MASTER);
         Map<String, String> cameraNames = new LinkedHashMap<>();
         Map<String, String> presetTypes = new LinkedHashMap<>();
@@ -153,6 +160,7 @@ public final class MasterFilterStore {
             if (line.isEmpty()) continue;
             String[] fields = line.split("\t", -1);
             String id = fields[0];
+            if (id.startsWith("mc_") && catalog.find(id) == null) continue;
             // Imported filters deleted since the camera's report are gone.
             if (MasterConfig.isImportId(id) && catalog.find(id) == null) continue;
             if (!current.contains(id)) current.add(id);
@@ -165,6 +173,7 @@ public final class MasterFilterStore {
         MasterLayout.Result layout = MasterLayout.compute(current, catalog, config.layout(), false);
         List<Row> rows = new ArrayList<>();
         for (String id : layout.order) {
+            if (!filters.isEmpty() && !(isPreset(id) ? presetTypes.getOrDefault(id, "") : id).startsWith("mc_")) continue;
             if (isPreset(id)) {
                 String type = presetTypes.get(id);
                 FilterEntry used = catalog.find(type);
@@ -181,7 +190,7 @@ public final class MasterFilterStore {
                 : cameraNames.containsKey(id) ? cameraNames.get(id)
                 : CAMERA_NAMES.containsKey(id) ? CAMERA_NAMES.get(id) : id;
             rows.add(new Row(id, category, title, MasterLayout.isVisible(id, catalog, config.layout()),
-                MasterLayout.STANDARD.equals(id), entry != null && entry.source == FilterEntry.Source.IMPORTED, false));
+                MasterLayout.STANDARD.equals(id), (entry != null && entry.source == FilterEntry.Source.IMPORTED) || NikonRecipes.importId(id) != 0, false));
         }
         return rows;
     }
@@ -193,6 +202,7 @@ public final class MasterFilterStore {
         List<String> order = ids(rows);
         order.add(to, order.remove(from));
         MasterConfig config = config();
+        for (String id : config.order) if (!order.contains(id)) order.add(id);
         save(new MasterConfig(order, config.visible, config.imported));
     }
 
@@ -229,6 +239,11 @@ public final class MasterFilterStore {
 
     /** Renames an imported filter in place, keeping its ID, LUT file, order and visibility. */
     public synchronized void renameImported(String id, String newTitle) throws IOException {
+        int recipe = NikonRecipes.importId(id);
+        if (recipe != 0) {
+            new NikonRecipes(dir).rename(recipe, newTitle);
+            return;
+        }
         if (!MasterConfig.isImportId(id)) throw new IllegalArgumentException("Not an imported filter: " + id);
         String cleaned = new MasterConfig.Imported(id, newTitle, 1).title;
         if (cleaned.isEmpty()) throw new IllegalArgumentException("滤镜名称不能为空");
@@ -256,7 +271,9 @@ public final class MasterFilterStore {
         Map<String, Boolean> visible = new LinkedHashMap<>(config.visible);
         visible.remove(id);
         save(new MasterConfig(order, visible, imported));
-        lutFile(id).delete();
+        int recipe = NikonRecipes.importId(id);
+        if (recipe != 0) new NikonRecipes(dir).delete(recipe);
+        else lutFile(id).delete();
     }
 
     static String titleOf(String fileName) {

@@ -31,7 +31,7 @@ public final class Diagnostics {
     private static int symbolsResolved;
     private static int symbolsMissing;
     private static volatile String masterStock;
-    private static volatile boolean filesMounted = true;
+    private static volatile boolean essentialPayloadVerified = true;
 
     private Diagnostics() {}
 
@@ -48,6 +48,10 @@ public final class Diagnostics {
         try {
             XposedBridge.hookMethod(callMethod(XposedHelpers.findClass(provider, loader)), new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if ("camera".equals(section) && local.jiege.settings.MasterFilterContract.METHOD_CARDS.equals(param.args[0])) {
+                        param.setResult(fromModule() ? Settings.selectedCard() : Bundle.EMPTY);
+                        return;
+                    }
                     if (!DiagnosticsContract.METHOD_STATE.equals(param.args[0])) return;
                     param.setResult(fromModule() ? state() : Bundle.EMPTY);
                 }
@@ -69,8 +73,8 @@ public final class Diagnostics {
     }
 
     /** Whether this process sees the module's /odm files. */
-    public static void setFilesMounted(boolean mounted) {
-        filesMounted = mounted;
+    public static void setEssentialPayloadVerified(boolean mounted) {
+        essentialPayloadVerified = mounted;
     }
 
     /** The camera's master filter list as laid out (MasterFilterContract stock list text). */
@@ -110,7 +114,7 @@ public final class Diagnostics {
         if (shutters >= 0) state.putLong(DiagnosticsContract.KEY_SHUTTER_COUNT, shutters);
         long today = local.jiege.hook.shutter.ShutterCount.today();
         if (today >= 0) state.putLong(DiagnosticsContract.KEY_SHUTTER_TODAY, today);
-        state.putBoolean(DiagnosticsContract.KEY_FILES_MOUNTED, filesMounted);
+        state.putBoolean(DiagnosticsContract.KEY_FILES_MOUNTED, essentialPayloadVerified);
         state.putString(DiagnosticsContract.KEY_PROCESS, Application.getProcessName());
         state.putString(DiagnosticsContract.KEY_MODULE_APK, Symbols.modulePath());
         return state;

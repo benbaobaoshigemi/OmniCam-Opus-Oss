@@ -8,7 +8,6 @@ const Style &lumixStyle();
 const Style &filmStyle();
 const Style &canonStyle();
 const Style &darktableStyle();
-const Style &firmwareStyle();
 const Style &x100viStyle();
 const Style &m9Style();
 const Style &m240Style();
@@ -17,14 +16,15 @@ const Style &basicStyle();
 const Style &adobeStyle();
 const Style &stockStyle();
 const Style &logStyle();
+const Style &nikonStyle();
 
 namespace {
 
 const Style *const *styles(size_t &count) {
     static const Style *const all[] = {&hncsStyle(),      &lumixStyle(),    &filmStyle(), &canonStyle(),
-                                       &darktableStyle(), &firmwareStyle(), &x100viStyle(),  &m9Style(),  &m240Style(), &m10rStyle(),
+                                       &darktableStyle(), &x100viStyle(),  &m9Style(),  &m240Style(), &m10rStyle(),
                                        &basicStyle(),
-                                       &adobeStyle(),     &stockStyle(), &logStyle()};
+                                       &adobeStyle(),     &stockStyle(), &logStyle(), &nikonStyle()};
     count = sizeof(all) / sizeof(all[0]);
     return all;
 }

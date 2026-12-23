@@ -12,6 +12,7 @@ final class CameraWatermarkStore implements WatermarkCore.Store {
     static final String PHOTO_OPEN = "pref_ai_master_watermark_photo_open_state";
     static final String PHOTO_SWITCH = "pref_watermark_capture_switch_key";
     static final String GR_STYLE = "pref_ai_master_watermark_mode_limit_style_id";
+    static final String GR_STYLE_MEMORY = "pref_jiege_wm_gr_style";
     static final String GR_BACKUP = GR_STYLE + "_backup";
     static final String GR_OPEN = "pref_ai_master_watermark_mode_limit_open_state";
     static final String GR_SWITCH = "pref_watermark_gr_capture_switch_key";
@@ -23,7 +24,6 @@ final class CameraWatermarkStore implements WatermarkCore.Store {
     private final Symbols symbols;
     private final ClassLoader loader;
     private final Map<String, Object> keys = new HashMap<>();
-    private volatile Object modeKey;
     private volatile Object grSwitchKey;
 
     CameraWatermarkStore(Symbols symbols, ClassLoader loader) {
@@ -63,7 +63,22 @@ final class CameraWatermarkStore implements WatermarkCore.Store {
 
     String value(String name, String fallback) throws Throwable { return (String) read(name, fallback, false); }
 
-    void grStyle(String style) throws Throwable { write(GR_STYLE, style, false, false); }
+    void grStyle(String style) throws Throwable {
+        write(GR_STYLE, style, false, false);
+        saveGrStyleMemory(style);
+    }
+
+    void saveGrStyleMemory(String style) throws Throwable {
+        if (style != null && style.startsWith("gr_")) write(GR_STYLE_MEMORY, style, true, false);
+    }
+
+    String savedGrStyle(String fallback) throws Throwable {
+        String current = value(GR_STYLE, "");
+        if (current != null && current.startsWith("gr_")) return current;
+        String saved = (String) read(GR_STYLE_MEMORY, "", true);
+        if (saved != null && saved.startsWith("gr_")) return saved;
+        return fallback;
+    }
 
     /** Sets the GR watermark switch ("on" / "off"). */
     void grSwitch(String value) throws Throwable {
@@ -79,12 +94,6 @@ final class CameraWatermarkStore implements WatermarkCore.Store {
         Object grKey = grSwitchKey;
         if (grKey == null) grSwitchKey = grKey = DataStore.key(symbols, "Keys.grWatermark", GR_SWITCH);
         return !"off".equals(DataStore.get(symbols, loader, grKey, "on"));
-    }
-
-    String mode() throws Throwable {
-        Object key = modeKey;
-        if (key == null) modeKey = key = DataStore.key(symbols, "Keys.cameraMode", "pref_camera_mode_key");
-        return (String) DataStore.get(symbols, loader, key, "common");
     }
 
     @Override public synchronized String owner() throws Throwable {

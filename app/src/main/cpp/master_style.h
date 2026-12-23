@@ -35,6 +35,9 @@ class Renderer {
 public:
     virtual ~Renderer() = default;
     virtual void render(const detail::Vec3 &scene, float out[3]) const = 0;
+    // A native filter samples the engine's encoded base, independently of the sensor.
+    virtual double filterAxis(double code) const { return code; }
+    virtual bool filter(const detail::Vec3 &, float[3]) const { return false; }
     // HLG-encoded HDR master in [0, 1] for the capture paths (bypasses invertOutput); only asked of a style whose hdrTail is not null.
     virtual bool renderHdr(const detail::Vec3 &, float[3]) const { return false; }
 };
@@ -44,8 +47,10 @@ public:
 class HdrTail {
 public:
     virtual ~HdrTail() = default;
-    // The master's linear P3 light at HLG code 1.0.
+    // Linear signal at HLG code 1.0 in the working space used by renderHdr.
     virtual double peak() const = 0;
+    // Gain map ratio relative to SDR white, independent of the P010 transport.
+    virtual double gainMapMax() const { return 0; }  // zero keeps the stock range
     // Master light -> display-linear P3 SDR in [0, 1] and HDR, SDR white = 1.
     virtual void split(const detail::Vec3 &master, detail::Vec3 &sdr, detail::Vec3 &hdr) const = 0;
 };

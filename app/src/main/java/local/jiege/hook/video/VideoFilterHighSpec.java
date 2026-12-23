@@ -1,5 +1,6 @@
 package local.jiege.hook.video;
 
+import local.jiege.hook.modestate.CameraMode;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
@@ -34,9 +35,6 @@ public final class VideoFilterHighSpec {
     private static final String BEAUTY_KEY = "feature_facebeauty_enable";
     private static final String RETENTION = "oplus_video_filter_portrait_retention";
     private static final String NEON = "oplus_video_filter_neon";
-
-    /** Last mode seen by the filter presenter; the conflict lookup has no mode of its own. */
-    private static volatile String currentMode;
 
     private VideoFilterHighSpec() {}
 
@@ -74,9 +72,9 @@ public final class VideoFilterHighSpec {
 
         Class<?> featureInfo = XposedHelpers.findClass("com.oplus.ocs.camera.configure.ProtobufFeatureInfoImpl", classLoader);
         XposedBridge.hookAllMethods(featureInfo, "getConflictFeatureList", new XC_MethodHook() {
-            @Override protected void afterHookedMethod(MethodHookParam param) {
+            @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                 String from = String.valueOf(XposedHelpers.callMethod(param.thisObject, "getFeatureKeyName"));
-                if (!(param.getResult() instanceof List) || !MODE.equals(currentMode)) return;
+                if (!(param.getResult() instanceof List) || !MODE.equals(CameraMode.current())) return;
                 boolean fromSpec = SPEC_KEYS.contains(from);
                 if (!fromSpec && !released(from)) return;
                 List<?> result = (List<?>) param.getResult();
@@ -94,8 +92,7 @@ public final class VideoFilterHighSpec {
         XposedBridge.hookMethod(symbols.method("FilterPresenter.rebuildVideo"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 Object w = param.thisObject;
-                currentMode = mode(w);
-                if (!MODE.equals(currentMode) || !enabled()) return;
+                if (!MODE.equals(mode(w)) || !enabled()) return;
                 Spec spec = Spec.read(w);
                 if (spec == null || !spec.allowed()) return;
                 int index = (Integer) symbols.call("FilterPresenter.currentIndex", w);
@@ -114,8 +111,7 @@ public final class VideoFilterHighSpec {
         XposedBridge.hookMethod(symbols.method("FilterPresenter.select"), new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                 Object w = param.thisObject;
-                currentMode = mode(w);
-                if (!MODE.equals(currentMode) || !enabled()) return;
+                if (!MODE.equals(mode(w)) || !enabled()) return;
                 int index = (Integer) param.args[0];
                 if (index <= 0 || index <= noneIndex || (Integer) symbols.call("FilterPresenter.currentIndex", w) != index) return;
                 String type = type(w, index);

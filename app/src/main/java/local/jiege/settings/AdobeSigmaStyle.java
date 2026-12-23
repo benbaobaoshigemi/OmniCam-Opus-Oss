@@ -15,7 +15,7 @@ final class AdobeSigmaStyle extends MasterStyle {
     private static final Choice STYLE = new Choice("适马色彩", "master_look_adobe_sigma", ADOBE_SIGMA_IDS, ADOBE_SIGMA_LABELS, null, ALWAYS);
 
     AdobeSigmaStyle() {
-        super(13, "适马", "Adobe Camera Raw 适马 fp 电影感与 Foveon 色彩");
+        super(MasterStyles.STYLE_ADOBE_SIGMA, "适马", "Adobe Camera Raw 适马 fp 电影感与 Foveon 色彩");
     }
 
     @Override public Choice[] choices() {

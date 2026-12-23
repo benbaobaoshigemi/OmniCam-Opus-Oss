@@ -1,0 +1,10 @@
+{
+  "wm_time_yyyy_MM_dd_HH_mm": {
+    "default": "yyyy.MM.dd HH:mm",
+    "zh-rCN": "yyyy.MM.dd HH:mm"
+  },
+  "wm_leica_202_name": {
+    "zh-rCN": "徕卡限定水印·无机型",
+    "default": "Leica Limited Edition (No Model)"
+  }
+}

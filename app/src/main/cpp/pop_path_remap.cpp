@@ -7,6 +7,7 @@
 #include <android/log.h>
 
 #include "native_hooks.h"
+#include "master_filter_lut.h"
 
 // POP port, native half: the POP retro settings and Meishe LUTs are staged by service.sh under
 // the camera's private files. Reads of the ODM paths are redirected there when a staged copy
@@ -69,7 +70,11 @@ static const char *remap(const char *path, char *buf, size_t n) {
         return path;
     }
     if (std::strncmp(path, kOdmLut, sizeof(kOdmLut) - 1) == 0) {
-        std::snprintf(buf, n, "%s%s", kAppLut, path + sizeof(kOdmLut) - 1);
+        const char *file = path + sizeof(kOdmLut) - 1;
+        if (std::strncmp(file, "mc_", 3) == 0) {
+            return mastercolor::filterPath(file, buf, n) ? buf : path;
+        }
+        std::snprintf(buf, n, "%s%s", kAppLut, file);
         if (destExists(buf)) {
             return buf;
         }

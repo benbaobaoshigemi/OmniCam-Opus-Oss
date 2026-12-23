@@ -9,7 +9,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
 import local.jiege.hook.common.Log;
-import local.jiege.hook.common.ModuleAssetFile;
+import local.jiege.hook.common.ModuleSoundAssetCache;
 import local.jiege.hook.common.Settings;
 import local.jiege.hook.gr.GrShutterSound;
 import local.jiege.settings.ModuleSettings;
@@ -42,7 +42,7 @@ public final class ShutterSoundChoice {
                     int priority = (Integer) param.args[2];
                     try {
                         if (style == ModuleSettings.SHUTTER_SOUND_RETRO) {
-                            File file = ModuleAssetFile.extract(context, "shutter_sounds/hasselblad_click.ogg", "jiege_shutter_retro.ogg");
+                            File file = ModuleSoundAssetCache.materializePackagedSound(context, "shutter_sounds/hasselblad_click.ogg");
                             param.setResult(pool.load(file.getPath(), priority));
                         } else if (style == ModuleSettings.SHUTTER_SOUND_XPAN) {
                             int xpan = context.getResources().getIdentifier(XPAN, "raw", context.getPackageName());

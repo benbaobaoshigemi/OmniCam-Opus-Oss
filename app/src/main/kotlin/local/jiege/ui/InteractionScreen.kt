@@ -91,13 +91,6 @@ internal fun InteractionScreen(
                         store.setInt(ModuleSettings.FILTER_PANEL_TRIGGER, next)
                     },
                 )
-                UiDivider()
-                CouiSettingSwitch(
-                    store = store,
-                    key = ModuleSettings.AI_COMPOSITION_CLOUD,
-                    title = "AI 灵感构图",
-                    summary = "接入系统云端构图推荐与陀螺仪引导",
-                )
             }
         }
         item(key = "memory_and_keylaunch") {
@@ -113,6 +106,12 @@ internal fun InteractionScreen(
                     store = store,
                     key = ModuleSettings.LIVE_PHOTO_PER_MODE,
                     title = "实况按模式独立",
+                )
+                UiDivider()
+                CouiSettingSwitch(
+                    store = store,
+                    key = ModuleSettings.RATIO_PER_MODE,
+                    title = "画幅按模式独立",
                 )
                 UiDivider()
                 CouiSettingSwitch(

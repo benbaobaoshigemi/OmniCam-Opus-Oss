@@ -1,5 +1,4 @@
-// Hasselblad HNCS: Phocus 4.1.1 HasselbladRGB + BT.601 2D colour map, HDR film curve, HighlightStrength(50,50), CIE L*
-// preset curves/saturation, and Display P3 C1 highlight shoulder + gamut preservation.
+// Phocus 4.1.1 HNCS. Both renditions start at the output of ColorCorrect.
 // Look "hncs" comes from hncs_engine.bin; looks/hncs_<id>.bin (kind 9) supply variants. tools/mastercolor/hncs_engine.py is the reference.
 #include <algorithm>
 #include <array>
@@ -20,12 +19,14 @@ namespace {
 using namespace detail;
 
 constexpr double kHdrMaxGain = 10000.0 / 203.0;
+// Reserve HLG code 0.5 for the top of the midtones (1/3). A reversible
+// shoulder keeps the full ColorCorrect range without spending most P010 codes on highlights.
+constexpr double kTransportScale = 11.0 / (3.0 - 1.0 / kHdrMaxGain);
+constexpr double kTransportSlope = 1.0 - kTransportScale / kHdrMaxGain;
 constexpr double kGammaHass = 563.0 / 256.0;
-// Phocus CColorCorrect (0x180a0c7b0 / 0x180a0d9b0): near-neutral & shadow desaturation on HasselbladRGB [0, kHdrMaxGain].
-constexpr double kCcGrayLow = 0.005;
-constexpr double kCcGrayHigh = 0.07;
+// Phocus 4.1.1 CColorCorrect (0x180a0d9b0): gray_w disabled ([rbx+0xe0]=0), shadow weight from transformed Y.
 constexpr double kCcDarkDrop = 0.123;
-constexpr double kCcDarkLumaLimit = 15500.0 / 65535.0;
+constexpr double kCcDarkLumaLimit = 5627.459201214812 / 65535.0;
 constexpr uint32_t kFlagCompandingGamma = 1u << 0;
 constexpr uint32_t kFlagIsReproduction = 1u << 1;
 constexpr uint32_t kFlagHighlightStrength = 1u << 2;
@@ -34,10 +35,9 @@ constexpr uint32_t kFlagHasGradation = 1u << 3;
 const Mat3 kXyzD50ToHass = {1.768049, -0.490119, -0.260191,
                              -0.805970, 1.750069, 0.032788,
                              0.034066, -0.093962, 1.286342};
-constexpr double kKr601 = 0.2989, kKg601 = 0.5866, kKb601 = 0.1145;
-const Mat3 kRgbToYcc = {kKr601, kKg601, kKb601,
-                        -kKr601 / (2.0 * (1.0 - kKb601)), -kKg601 / (2.0 * (1.0 - kKb601)), 0.5,
-                        0.5, -kKg601 / (2.0 * (1.0 - kKr601)), -kKb601 / (2.0 * (1.0 - kKr601))};
+const Mat3 kRgbToYcc = {0.2989, 0.5866, 0.1145,
+                        -0.1687, -0.3312, 0.5,
+                        0.5, -0.4183, -0.0816};
 
 inline double hdrRgbLimit() {
     static const double v = std::pow(kHdrMaxGain, 1.0 / kGammaHass);
@@ -120,6 +120,11 @@ const std::vector<float> &defaultHdrFilm(const EngineData &d) {
     return cache;
 }
 
+const Mat3 &phocusHassToP3() {
+    static const Mat3 m = mul(mul(inv(kP3ToXyz), cat(kD50, kD65)), inv(kXyzD50ToHass));
+    return m;
+}
+
 Vec3 rgb2Hsl(const Vec3 &rgb) {
     double r = rgb[0], g = rgb[1], b = rgb[2];
     double mn = std::min({r, g, b}), mx = std::max({r, g, b});
@@ -186,6 +191,7 @@ Vec3 applyHighlightStrength(const Vec3 &rgbHdrNorm) {
     constexpr double asf = 1.0 - sb;
     constexpr double satB = kDesat / 100.0;
 
+    if (std::max({rgbHdrNorm[0], rgbHdrNorm[1], rgbHdrNorm[2]}) <= x1) return rgbHdrNorm;
     Vec3 x{}, rgbHs{};
     for (int c = 0; c < 3; ++c) {
         double xc = std::clamp(rgbHdrNorm[c], 0.0, 1.0);
@@ -297,23 +303,27 @@ leicawb::Profile x2dAdobeProfile(const EngineData &d) {
     return p;
 }
 
-struct Plan {
-    const EngineData *d = nullptr;
-    Mat3 camToHass{}, hassToP3{}, rgbToYcc{}, yccToRgb{};
-    std::vector<float> table;
+struct Tone {
+    const std::vector<float> *film = nullptr;
     const std::vector<float> *hdrFilm = nullptr;
     const std::vector<float> *gradation = nullptr;
-    bool applyHs = true;
+    bool applyHs = true, compandingGamma = false, reproduction = false;
     double satScale = 1.0, contrast = 0.0, gamma = 1.0;
 };
 
-void renderPlan(const Plan &p, const Vec3 &x2dWbScaled, bool hdrFull, float out[3]) {
+struct Plan {
+    const EngineData *d = nullptr;
+    Mat3 camToYcc{}, yccToRgb{};
+    std::vector<float> table;
+    Tone tone;
+};
+
+Vec3 colorCorrect(const Plan &p, Vec3 camera) {
     const EngineData &d = *p.d;
-    Vec3 hass = xform(p.camToHass, x2dWbScaled);
-    // Phocus feeds CColorCorrect 16-bit unsigned HasselbladRGB [0..65535] -> [0..kHdrMaxGain].
-    for (double &c : hass) c = std::clamp(c, 0.0, kHdrMaxGain);
-    Vec3 ycc = xform(p.rgbToYcc, hass);
-    if (ycc[0] > 1e-6) {
+    for (double &c : camera) c = std::clamp(c, 0.0, kHdrMaxGain);
+    const Vec3 ycc = xform(p.camToYcc, camera);
+    Vec3 hass{};
+    if (ycc[0] > 0.0) {
         double px = std::clamp(d.divFactor * ycc[1] / ycc[0] - d.cbStart, 0.0, double(d.gw - 1));
         double py = std::clamp(d.divFactor * ycc[2] / ycc[0] - d.crStart, 0.0, double(d.gh - 1));
         int x0 = std::min(std::max(int(std::floor(px)), 0), d.gw - 2);
@@ -327,24 +337,19 @@ void renderPlan(const Plan &p, const Vec3 &x2dWbScaled, bool hdrFull, float out[
             double r1 = at(y0 + 1, x0, c) * (1.0 - fx) + at(y0 + 1, x0 + 1, c) * fx;
             mapped[c] = r0 * (1.0 - fy) + r1 * fy;
         }
-        double mean = (hass[0] + hass[1] + hass[2]) / 3.0;
-        double sat = mean > 1e-12
-            ? std::max({std::abs(hass[0] - mean), std::abs(hass[1] - mean), std::abs(hass[2] - mean)}) / mean
-            : 0.0;
-        double grayW = sat < kCcGrayHigh ? (sat - kCcGrayLow) / (kCcGrayHigh - kCcGrayLow) : 1.0;
         double tDark = std::max(1.0 - ycc[0] / kCcDarkLumaLimit, 0.0);
-        double darkW = 1.0 - kCcDarkDrop * tDark * tDark;
-        double w = std::max(0.0, std::min(grayW, darkW));
+        double w = std::max(0.0, 1.0 - kCcDarkDrop * tDark * tDark);
         double chromaScale = ycc[0] * w / d.divFactor;
-        hass = xform(p.yccToRgb, {ycc[0], mapped[0] * chromaScale, mapped[1] * chromaScale});
-        for (double &c : hass) c = std::clamp(c, 0.0, kHdrMaxGain);
+        hass = xform(p.yccToRgb, {0.0, mapped[0] * chromaScale, mapped[1] * chromaScale});
+        for (double &c : hass) c = std::clamp(ycc[0] + c, 0.0, kHdrMaxGain);
     }
-    const double limit = hdrRgbLimit();
+    return hass;
+}
+
+Vec3 adjust(const Tone &p, const Vec3 &linear, double limit) {
+    if (!p.gradation && p.gamma == 1.0 && p.contrast == 0.0 && p.satScale == 1.0) return linear;
     Vec3 perc{};
-    for (int c = 0; c < 3; ++c) {
-        double hdrNorm = eval1d(*p.hdrFilm, hass[c] / kHdrMaxGain);
-        perc[c] = std::clamp(fwdLStar(hdrNorm * kHdrMaxGain) / limit, 0.0, 1.0);
-    }
+    for (int c = 0; c < 3; ++c) perc[c] = std::clamp(fwdLStar(linear[c]) / limit, 0.0, 1.0);
     if (p.gradation || p.gamma != 1.0 || p.contrast != 0.0) {
         Vec3 curved{};
         for (int c = 0; c < 3; ++c) {
@@ -365,51 +370,44 @@ void renderPlan(const Plan &p, const Vec3 &x2dWbScaled, bool hdrFull, float out[
         hsl[1] = std::clamp(hsl[1] * p.satScale, 0.0, 1.0);
         perc = hsl2Rgb(hsl);
     }
-    Vec3 linHdr{};
-    for (int c = 0; c < 3; ++c) linHdr[c] = invLStar(perc[c] * limit) / kHdrMaxGain;
-    if (p.applyHs) linHdr = applyHighlightStrength(linHdr);
-    Vec3 p3Hdr = xform(p.hassToP3, {linHdr[0] * kHdrMaxGain, linHdr[1] * kHdrMaxGain, linHdr[2] * kHdrMaxGain});
-    if (hdrFull) {
-        Vec3 safe = pullToP3Gamut(p3Hdr, kHncsHdrPeak);
-        for (int c = 0; c < 3; ++c) out[c] = float(hlgOetf(safe[c] / kHncsHdrPeak));
-        return;
+    for (double &c : perc) c = invLStar(c * limit);
+    return perc;
+}
+
+inline Vec3 clipRange(Vec3 v, double hi) {
+    for (double &c : v) c = std::clamp(c, 0.0, hi);
+    return v;
+}
+
+Vec3 renderSdr(const Tone &p, Vec3 hass) {
+    for (double &c : hass) {
+        if (p.reproduction) c = std::clamp(c, 0.0, 1.0);
+        else {
+            const double v = eval1d(*p.film, c);
+            c = p.compandingGamma ? std::pow(v, kGammaHass) : invLStar(v);
+        }
     }
-    double y = p3Hdr[0] * kP3Luma[0] + p3Hdr[1] * kP3Luma[1] + p3Hdr[2] * kP3Luma[2];
-    if (y <= 0.0) {
-        out[0] = out[1] = out[2] = 0.0f;
-        return;
-    }
-    double mn = std::min({p3Hdr[0], p3Hdr[1], p3Hdr[2]});
-    if (mn < 0.0) {
-        double s = y / std::max(y - mn, 1e-12);
-        for (int c = 0; c < 3; ++c) p3Hdr[c] = y + (p3Hdr[c] - y) * s;
-    }
-    double y2 = shoulderC1(y, 0.35);
-    double r = y2 / std::max(y, 1e-12);
-    Vec3 disp = pullToP3Gamut({p3Hdr[0] * r, p3Hdr[1] * r, p3Hdr[2] * r});
-    for (int c = 0; c < 3; ++c) out[c] = float(disp[c]);
+    return clipRange(xform(phocusHassToP3(), adjust(p, hass, 1.0)), 1.0);
+}
+
+Vec3 renderHdrP3(const Tone &p, Vec3 hass) {
+    for (double &c : hass) c = eval1d(*p.hdrFilm, c / kHdrMaxGain);
+    if (p.applyHs) hass = applyHighlightStrength(hass);
+    for (double &c : hass) c *= kHdrMaxGain;
+    return clipRange(xform(phocusHassToP3(), adjust(p, hass, hdrRgbLimit())), kHncsHdrPeak);
 }
 
 void makePlan(const EngineData &d, double cctPhocus, Plan &p) {
     p.d = &d;
     double ttab = std::floor(std::min(std::max(cctPhocus, 2000.0), double(d.tableMax)));
     std::vector<double> t = interpolate(d.tables, ttab);
-    double tmat = std::clamp(cctPhocus, 2000.0, double(d.matrixMax));
+    double tmat = std::clamp(std::floor(cctPhocus), 2000.0, double(d.matrixMax));
     std::vector<double> mVec = interpolate(d.matrices, tmat);
     Mat3 matPhocus{};
     for (int i = 0; i < 9; ++i) matPhocus[i] = mVec[i];
-    Mat3 hassToXyzD50 = inv(kXyzD50ToHass);
-    p.camToHass = mul(kXyzD50ToHass, matPhocus);
-    p.hassToP3 = mul(mul(inv(kP3ToXyz), cat(kD50, kD65)), hassToXyzD50);
-    p.rgbToYcc = kRgbToYcc;
+    p.camToYcc = mul(kRgbToYcc, mul(kXyzD50ToHass, matPhocus));
     p.yccToRgb = inv(kRgbToYcc);
     p.table.assign(t.begin(), t.end());
-    p.hdrFilm = &defaultHdrFilm(d);
-    p.gradation = nullptr;
-    p.applyHs = false;  //手机端 BasicTone LUT 限 [0, 1]，高光留给后续 HDRTransform 处理
-    p.satScale = 1.0;
-    p.contrast = 0.0;
-    p.gamma = 1.0;
 }
 
 struct HncsLook : Look {
@@ -417,9 +415,30 @@ struct HncsLook : Look {
     uint32_t flags = 0;
     float satScale = 1.0f, contrast = 0.0f, gamma = 1.0f;
     std::vector<float> hdrFilm;
+    std::vector<float> film;
     std::vector<Anchor> tables;
     std::vector<float> gradation;
 };
+
+Tone toneFor(const HncsLook *look) {
+    Tone t;
+    if (!look) {
+        const auto &d = engineData();
+        t.film = &d.film;
+        t.hdrFilm = &defaultHdrFilm(d);
+    } else {
+        t.film = &look->film;
+        t.hdrFilm = &look->hdrFilm;
+        t.gradation = (look->flags & kFlagHasGradation) ? &look->gradation : nullptr;
+        t.applyHs = (look->flags & kFlagHighlightStrength) != 0;
+        t.compandingGamma = (look->flags & kFlagCompandingGamma) != 0;
+        t.reproduction = (look->flags & kFlagIsReproduction) != 0;
+        t.satScale = look->satScale;
+        t.contrast = look->contrast;
+        t.gamma = look->gamma;
+    }
+    return t;
+}
 
 class HncsRenderer : public Renderer {
 public:
@@ -429,28 +448,41 @@ public:
     double sensorScale = 1.0;
     leicawb::Vec3 x2dScale{};
 
+    Vec3 corrected(const Vec3 &sensor) const {
+        const auto raw = (*bridge)({sensor[0] * sensorScale, sensor[1] * sensorScale, sensor[2] * sensorScale});
+        return colorCorrect(plan, {raw[0] * x2dScale[0], raw[1] * x2dScale[1], raw[2] * x2dScale[2]});
+    }
+
     void render(const Vec3 &sensor, float out[3]) const override {
-        const leicawb::Vec3 x2dRaw = (*bridge)({sensor[0] * sensorScale, sensor[1] * sensorScale, sensor[2] * sensorScale});
-        renderPlan(plan, {x2dRaw[0] * x2dScale[0], x2dRaw[1] * x2dScale[1], x2dRaw[2] * x2dScale[2]}, false, out);
+        const Vec3 sdr = renderSdr(plan.tone, corrected(sensor));
+        for (int c = 0; c < 3; ++c) out[c] = float(sdr[c]);
     }
 
     bool renderHdr(const Vec3 &sensor, float out[3]) const override {
-        const leicawb::Vec3 x2dRaw = (*bridge)({sensor[0] * sensorScale, sensor[1] * sensorScale, sensor[2] * sensorScale});
-        renderPlan(plan, {x2dRaw[0] * x2dScale[0], x2dRaw[1] * x2dScale[1], x2dRaw[2] * x2dScale[2]}, true, out);
+        // Carry the shared HasselbladRGB signal through P010 before either film curve or P3 gamut mapping.
+        const Vec3 hass = corrected(sensor);
+        for (int c = 0; c < 3; ++c) out[c] = float(hlgOetf(hass[c] / (kTransportScale + kTransportSlope * hass[c])));
         return true;
     }
 };
 
-// The SDR base of the HNCS master: a luminance shoulder, hue and chroma held inside P3.
 class HncsTail : public HdrTail {
 public:
-    double peak() const override { return kHncsHdrPeak; }
+    explicit HncsTail(std::shared_ptr<const HncsLook> look)
+        : look_(std::move(look)), tone_(toneFor(look_.get())) {}
+
+    double peak() const override { return 1.0; }
+    double gainMapMax() const override { return kHncsHdrPeak; }
     void split(const Vec3 &master, Vec3 &sdr, Vec3 &hdr) const override {
-        hdr = master;
-        const double y = hdr[0] * kP3Luma[0] + hdr[1] * kP3Luma[1] + hdr[2] * kP3Luma[2];
-        const double scale = y > 0.0 ? shoulderC1(y, 0.35) / y : 0.0;
-        sdr = pullToP3Gamut({hdr[0] * scale, hdr[1] * scale, hdr[2] * scale}, 1.0);
+        Vec3 hass{};
+        for (int c = 0; c < 3; ++c) hass[c] = kTransportScale * master[c] / (1.0 - kTransportSlope * master[c]);
+        sdr = renderSdr(tone_, hass);
+        hdr = renderHdrP3(tone_, hass);
     }
+
+private:
+    std::shared_ptr<const HncsLook> look_;
+    Tone tone_;
 };
 
 class HncsStyle : public Style {
@@ -460,9 +492,13 @@ public:
     bool ownsKind(uint32_t kind) const override { return kind == 9; }
     bool sensorInput() const override { return true; }
 
-    std::shared_ptr<const HdrTail> hdrTail(const std::shared_ptr<const Look> &, const Key &) const override {
-        static const auto tail = std::make_shared<const HncsTail>();
-        return tail;
+    std::shared_ptr<const HdrTail> hdrTail(const std::shared_ptr<const Look> &file, const Key &) const override {
+        if (file) {
+            auto lk = std::static_pointer_cast<const HncsLook>(file);
+            return std::make_shared<const HncsTail>(lk);
+        }
+        static const auto defaultTail = std::make_shared<const HncsTail>(nullptr);
+        return defaultTail;
     }
 
     std::shared_ptr<const Look> parse(uint32_t, const std::vector<uint8_t> &blob, size_t &at) const override {
@@ -484,6 +520,7 @@ public:
         if (!ok || !(look->k > 0.0f) || !(look->gamma > 0.0f)) return nullptr;
         buildHdrFilmCurve(film, (look->flags & kFlagCompandingGamma) != 0,
                           (look->flags & kFlagIsReproduction) != 0, look->hdrFilm);
+        look->film = std::move(film);
         return look;
     }
 
@@ -521,15 +558,10 @@ public:
             renderer->look = std::static_pointer_cast<const HncsLook>(file);
             const HncsLook &lk = *renderer->look;
             k = double(lk.k);
-            renderer->plan.hdrFilm = &lk.hdrFilm;
-            renderer->plan.gradation = (lk.flags & kFlagHasGradation) != 0 ? &lk.gradation : nullptr;
-            renderer->plan.applyHs = false;
-            renderer->plan.satScale = double(lk.satScale);
-            renderer->plan.contrast = double(lk.contrast);
-            renderer->plan.gamma = double(lk.gamma);
             auto table = interpolate(lk.tables, std::floor(std::clamp(cctPhocus, 2000.0, double(d.tableMax))));
             renderer->plan.table.assign(table.begin(), table.end());
         }
+        renderer->plan.tone = toneFor(renderer->look.get());
         renderer->sensorScale = 0.18 / greyY;
         const double hncsScale = double(d.greyScene) / 0.18 * k * std::exp2(double(style::exposure(key)));
         renderer->x2dScale = {gainX2d[0] * hncsScale, gainX2d[1] * hncsScale, gainX2d[2] * hncsScale};

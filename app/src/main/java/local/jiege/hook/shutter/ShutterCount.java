@@ -46,7 +46,8 @@ public final class ShutterCount {
         Log.guard(TAG, "shutter count", ShutterCount::install);
     }
 
-    private static void install() throws Throwable {
+    private static synchronized void install() throws Throwable {
+        if (installed) return;
         final Symbols symbols = Symbols.get();
         final Field modeName = symbols.field("FeaturePresenter.modeName");
         modeName.setAccessible(true);
@@ -106,9 +107,10 @@ public final class ShutterCount {
             value = ++total;
             dayValue = ++dayCount;
             dayName = day;
+            // Keep submission under the same lock as incrementing; the writer observes capture order.
+            writer.execute(() -> save(value, dayName, dayValue));
         }
         Log.i(TAG, "shutter " + value + ", today " + dayValue + " (" + mode + ")");
-        writer.execute(() -> save(value, dayName, dayValue));
     }
 
     /** Reads the stored counts once; lock held. */

@@ -12,7 +12,7 @@ final class AdobeSonyStyle extends MasterStyle {
     private static final Choice STYLE = new Choice("索尼创意外观", "master_look_adobe_sony", ADOBE_SONY_IDS, ADOBE_SONY_LABELS, null, ALWAYS);
 
     AdobeSonyStyle() {
-        super(15, "索尼", "Adobe Camera Raw 索尼创意外观（Creative Look）");
+        super(MasterStyles.STYLE_ADOBE_SONY, "索尼", "Adobe Camera Raw 索尼创意外观（Creative Look）");
     }
 
     @Override public Choice[] choices() {

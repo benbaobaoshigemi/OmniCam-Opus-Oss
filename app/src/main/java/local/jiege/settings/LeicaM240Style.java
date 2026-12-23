@@ -55,7 +55,7 @@ final class LeicaM240Style extends MasterStyle {
     private static final Param[] ALL_PARAMS = LeicaWb.concat(PARAMS, WB_KELVIN);
 
     LeicaM240Style() {
-        super(17, "M240-P", "徕卡 M (Typ 240) 胶片模式");
+        super(MasterStyles.STYLE_LEICA_M240, "M240-P", "徕卡 M (Typ 240) 胶片模式");
     }
 
     @Override public Choice[] choices() {

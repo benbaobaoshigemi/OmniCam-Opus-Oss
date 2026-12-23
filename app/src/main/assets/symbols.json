@@ -22,7 +22,7 @@
    "params": [
     "int", "int", "int", "int", "int", "int", "java.lang.String", "int", "java.lang.String", "java.lang.String",
     "boolean", "java.lang.String", "float[]", "int", "boolean", "java.lang.String", "android.graphics.Rect[]", "byte[]",
-    "int", "int", "int", "int", "int", "float", "int", "boolean"
+    "int", "int", "int", "int", "int", "float", "int", "boolean", "float"
    ]
   },
   "FilterProcessParameter.setFilterName": {
@@ -148,11 +148,6 @@
     "pref_watermark_gr_capture_switch_key"
    ]
   },
-  "ProMode.menuSwitch": {
-   "kind": "method",
-   "in": "@ProMode",
-   "overrideOf": "@GrMode.menuSwitch"
-  },
   "PhotoMode.peakingMode": {
    "kind": "method",
    "in": "@PhotoMode",
@@ -248,6 +243,52 @@
    "kind": "method",
    "implOf": "@SettingsUi.setOptions",
    "multi": true
+  },
+  "Mode.previewAspect": {
+   "kind": "method",
+   "in": "@BaseMode",
+   "ret": "double",
+   "strings": [
+    "second_full",
+    "2.39_1",
+    "com.oplus.gr.mode.support"
+   ]
+  },
+  "Preview.session": {"kind":"method","params":["boolean"],"strings":["PreviewProcessor.createCaptureSession"]},
+  "PreviewInfo": {"kind":"class","paramOf":["@Mode.previewAspect",0]},
+  "Preview.modeSize": {"kind":"method","params":["@PreviewInfo"],"in":"@BaseMode","strings":["com.oplus.control.preview.sizes"],"ret":"android.util.Size"},
+  "Preview.provider": {"kind":"method","params":["@PreviewInfo"],"calledBy":["@Preview.session"],"invokes":["@Preview.modeSize"]},
+  "Preview.select": {"kind":"method","params":["java.util.List","double","boolean","int"],"strings":["com.oplus.custom.preview.width"],"ret":"android.util.Size"},
+  "Preview.fps": {"kind":"method","params":["int","int","int"],"in":"@PreviewInfo","calledBy":["@Preview.session"],"ret":"int"},
+  "Preview.updateSurface": {"kind":"method","params":["android.util.Size"],"strings":["updateSurfaceTexture, no camera screen nail"]},
+  "PreviewUI": {"kind":"class","ownerOf":"@Preview.updateSurface"},
+  "PreviewUI.texture": {"kind":"field","in":"@PreviewUI","type":"android.graphics.SurfaceTexture","readBy":["@Preview.updateSurface"]},
+  "Preview.drawBuffer": {"kind":"method","params":[null,"int","int","int","int"],"strings":["drawNormalPreview, mBufferList is empty"]},
+  "PreviewRenderer": {"kind":"class","ownerOf":"@Preview.drawBuffer"},
+  "Preview.transform": {"kind":"method","params":["float[]"],"in":"@PreviewRenderer","invokes":["Landroid/graphics/SurfaceTexture;->getTransformMatrix([F)V"]},
+  "Preview.drawTexture": {"kind":"method","params":[null,"int","int","int","int"],"in":"@PreviewRenderer","invokes":["@Preview.transform"]},
+  "PreviewRenderer.texture": {"kind":"field","in":"@PreviewRenderer","type":"android.graphics.SurfaceTexture","readBy":["@Preview.transform"]},
+  "Preview.effect": {"kind":"method","params":[null,null,"int","int","int","int",null,"java.util.Set","boolean"],"strings":["prepareGtmCurveBeforeEffects, HDR transform is not open"]},
+  "PreviewEffect": {"kind":"class","ownerOf":"@Preview.effect"},
+  "PreviewEffect.transform": {"kind":"method","params":[],"in":"@PreviewEffect","name":"getTextureTransform"},
+  "PreviewEffect.matrix": {"kind":"field","in":"@PreviewEffect","readBy":["@PreviewEffect.transform","@Preview.effect"],"type":"float[]"},
+  "PreviewFrame": {"kind":"class","paramOf":["@Preview.effect",6]},
+  "PreviewFrame.buffer": {"kind":"method","params":[],"in":"@PreviewFrame","calledBy":["@Preview.drawBuffer"],"ret":"android.hardware.HardwareBuffer"},
+  "RatioPresenter": {
+   "kind": "class",
+   "strings": [
+    "RatioPresenter",
+    "triggerFameRatioAgain, fame ratio is null!"
+   ]
+  },
+  "RatioPresenter.normalize": {
+   "kind": "method",
+   "in": "@RatioPresenter",
+   "params": [],
+   "ret": "void",
+   "strings": [
+    "triggerFameRatioAgain, fame ratio is null!"
+   ]
   },
   "ControlUi": {
    "kind": "class",
@@ -552,6 +593,17 @@
   },
   "CaptureView.proActive": {
    "kind": "field", "in": "com.oplus.camera.feature.captureparam.view.CaptureParamView", "type": "boolean", "writtenBy": ["@CaptureParams.gearClick"]
+  },
+  "CaptureParams.positionFilterShutter": {
+   "kind": "method", "in": "@CaptureParams", "params": ["boolean", "boolean"], "ret": "void",
+   "fields": [
+    "Lcom/oplus/camera/feature/captureparam/R$dimen;->standard_screen_height:I",
+    "Lcom/oplus/camera/feature/captureparam/R$dimen;->open_gate_shutter_translate_y:I"
+   ]
+  },
+  "CaptureParams.activity": {
+   "kind": "field", "in": "@FeaturePresenter", "type": "android.app.Activity",
+   "readBy": ["@CaptureParams.positionFilterShutter"]
   },
   "CaptureParams.effectMenu": {
    "kind": "field", "in": "@CaptureParams", "type": "@EffectMenuBase"
@@ -1492,10 +1544,16 @@
    "in": "@Card",
    "type": "boolean",
    "readBy": [
-    "@Shutter.keyEvent"
+    "@Card.sizeLog"
    ],
    "writtenBy": [
     "@Card.layout"
+   ]
+  },
+  "Card.sizeLog": {
+   "kind": "method",
+   "strings": [
+    "updateEffectStyleSize, index: "
    ]
   },
   "StageRequest": {
@@ -1870,6 +1928,21 @@
    "ret": "java.lang.String",
    "static": true
   },
+  "CameraEntry.parseLaunch": {
+   "kind": "method",
+   "in": "com.oplus.camera.entry.CameraEntry",
+   "params": [
+    "android.content.Intent",
+    "android.os.Bundle",
+    "android.app.Activity",
+    "boolean"
+   ],
+   "ret": "void",
+   "strings": [
+    "android_camera_launch_type",
+    "com.oplus.feature.quick.launch.support.mode"
+   ]
+  },
   "CameraEntry.parseIntentExtraInfo": {
    "kind": "method",
    "in": "com.oplus.camera.entry.CameraEntry",
@@ -2079,7 +2152,8 @@
     "java.lang.String",
     "boolean",
     "boolean",
-    "java.lang.String"
+    "java.lang.String",
+    "boolean"
    ],
    "ret": "boolean"
   },
@@ -2192,17 +2266,6 @@
     "Landroid/opengl/GLES20;->glDeleteProgram(I)V"
    ]
   },
-  "AiCompositionHelper": {
-   "kind": "class",
-   "name": "com.oplus.ocs.camera.OplusAICompositionHelper"
-  },
-  "AiCompositionHelper.feed": {
-   "kind": "method",
-   "ret": "void",
-   "invokes": [
-    "Lcom/oplus/ocs/camera/OplusAICompositionHelper;->runCompositionStreaming(Landroid/hardware/HardwareBuffer;Lcom/oplus/ocs/camera/OplusAICompositionHelper$CompositionStreamCallback;)Z"
-   ]
-  },
   "LivePhoto.autoOn": {
    "kind": "method",
    "params": [
@@ -2213,16 +2276,6 @@
     "livePhoto closed by user click, no need turn on",
     "livePhoto closed by restore default, no need turn on"
    ]
-  },
-  "HardwareBufferUtils.copyToBitmap": {
-   "kind": "method",
-   "in": "com.oplus.camera.common.utils.HardwareBufferUtils",
-   "name": "copyHardwareBufferToBitmap",
-   "params": [
-    "android.hardware.HardwareBuffer",
-    "android.graphics.Bitmap"
-   ],
-   "ret": "void"
   },
   "StageRequest.pictureCallback": {
    "kind": "method",
@@ -2475,6 +2528,16 @@
     "@EffectMenuBase.restore"
    ]
   },
+  "EffectMenu.layout": {
+   "kind": "method", "in": "@EffectMenu", "params": [], "ret": "void",
+   "fields": [
+    "Lcom/oplus/camera/feature/captureparam/R$dimen;->master_effect_seekbar_width_rack:I"
+   ]
+  },
+  "EffectMenu.layoutAnchor": {
+   "kind": "field", "in": "@EffectMenu", "type": "android.view.View",
+   "readBy": ["@EffectMenu.layout"]
+  },
   "EffectMenu.bipolar": {
    "kind": "method",
    "in": "@EffectMenu",
@@ -2489,6 +2552,23 @@
     "MasterEffectContainer"
    ],
    "super": "android.widget.LinearLayout"
+  },
+  "EffectContainer.draw": {
+   "kind": "method", "in": "@EffectContainer", "name": "onDraw", "params": ["android.graphics.Canvas"], "ret": "void"
+  },
+  "EffectContainer.backgroundBounds": {
+   "kind": "field", "in": "@EffectContainer", "type": "android.graphics.RectF",
+   "readBy": ["@EffectContainer.draw", "@EffectContainer.updateBounds"], "multi": true
+  },
+  "EffectContainer.backgroundRadius": {
+   "kind": "field", "in": "@EffectContainer", "type": "int", "static": false,
+   "readBy": ["@EffectContainer.draw"]
+  },
+  "FilterMask": {
+   "kind": "class", "strings": ["FilterMaskView"], "super": "android.view.View"
+  },
+  "FilterMask.draw": {
+   "kind": "method", "in": "@FilterMask", "name": "onDraw", "params": ["android.graphics.Canvas"], "ret": "void"
   },
   "EffectContainer.updateBounds": {
    "kind": "method",
@@ -2872,6 +2952,17 @@
    "ret": "int",
    "abstract": true
   },
+  "FilterStrip.input": {
+   "kind": "method",
+   "in": "com.oplus.camera.filter.GLProducerRender",
+   "name": "getFilterInputTextureId",
+   "ret": "int"
+  },
+  "FilterStrip.textureId": {
+   "kind": "field",
+   "type": "int",
+   "readBy": ["@FilterStrip.input"]
+  },
   "FilterMenu.strip": {
    "kind": "field",
    "in": "@FilterMenu",
@@ -3089,6 +3180,61 @@
    "kind": "field",
    "in": "@FilterPresenter",
    "type": "@StylePager"
+  },
+  "StylePager.activity": {
+   "kind": "field",
+   "in": "@StylePager",
+   "type": "android.app.Activity"
+  },
+  "StylePager.visible": {
+   "kind": "method",
+   "in": "@StylePager",
+   "params": [],
+   "ret": "boolean",
+   "calledBy": ["@FilterPresenter.showMenu", "@FilterPresenter.scrollNext"]
+  },
+  "StylePager.init": {
+   "kind": "method",
+   "in": "@StylePager",
+   "params": ["int", "int", "int"],
+   "ret": "void",
+   "calledBy": ["@FilterPresenter.showMenu"]
+  },
+  "Preset.isCustom": {
+   "kind": "method",
+   "in": "com.oplus.camera.common.utils.PresetDataUtil",
+   "name": "isCurrentCustomPreset",
+   "params": [],
+   "ret": "boolean",
+   "static": true
+  },
+  "FilterPresenter.styleName": {
+   "kind": "method",
+   "in": "@FilterPresenter",
+   "params": [],
+   "ret": "java.lang.String",
+   "strings": ["getFilterCurrNameId, filterNameList is empty"]
+  },
+  "FilterPresenter.featureQuery": {
+   "kind": "method",
+   "in": "@FilterPresenter",
+   "ret": "java.lang.Object",
+   "strings": ["jumpToCCDColdFilter, filter type list is empty"]
+  },
+  "StylePager.rebind": {
+   "kind": "method",
+   "in": "@StylePager",
+   "params": ["int", "int", "int"],
+   "ret": "void",
+   "invokes": ["@Preset.isCustom"],
+   "calledBy": ["@FilterPresenter.featureQuery"]
+  },
+  "StylePager.pages": {
+   "kind": "method",
+   "in": "@StylePager",
+   "params": ["int", "int", "int"],
+   "ret": "void",
+   "multi": true
   },
   "StylePager.sync": {
    "kind": "method",
@@ -3408,6 +3554,16 @@
    "in": "com.oplus.ocs.ipu.watermark.masterwatermark.MasterWatermarkCreator",
    "name": "buildParamsFromJson"
   },
+  "WatermarkCreator.updateExtInfos": {
+   "kind": "method",
+   "in": "com.oplus.ocs.ipu.watermark.masterwatermark.MasterWatermarkCreator",
+   "name": "updateElementExtInfos",
+   "static": true
+  },
+  "WatermarkParams": {
+   "kind": "class",
+   "name": "com.oplus.ocs.ipu.watermark.masterwatermark.MasterWatermarkCustomParams"
+  },
   "WatermarkCreator.isOverGeo": {
    "kind": "method",
    "in": "com.oplus.ocs.ipu.watermark.masterwatermark.MasterWatermarkCreator",
@@ -3577,6 +3733,23 @@
     "com.oplus.ocs.camera.CameraPictureCallback$CameraPictureResult"
    ],
    "ret": "@WatermarkShot",
+   "static": true
+  },
+  "WatermarkScaler": {
+   "kind": "class",
+   "strings": [
+    "getQuickJpegWatermarkBitmap, width: "
+   ]
+  },
+  "WatermarkScaler.scaleArea": {
+   "kind": "method",
+   "in": "@WatermarkScaler",
+   "params": [
+    "int",
+    "int",
+    "android.graphics.Bitmap"
+   ],
+   "ret": "android.graphics.Bitmap",
    "static": true
   },
   "WatermarkAppHelper.scaleHold": {
@@ -4147,6 +4320,12 @@
    ],
    "ret": "int[]"
   },
+  "MasterSection.selectStyle": {
+   "kind": "method",
+   "in": "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.WatermarkMasterSection",
+   "params": ["java.lang.String", "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.data.WatermarkEffectPhase"],
+   "ret": "void"
+  },
   "MasterSection.seriesTitle": {
    "kind": "method",
    "in": "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.WatermarkMasterSection",
@@ -4200,7 +4379,7 @@
   },
   "MasterVM.itemSize": {
    "kind": "field",
-   "in": "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.WatermarkMasterVM",
+   "in": "@MasterVM.onImagePack",
    "static": true,
    "type": "int",
    "readBy": [
@@ -4209,7 +4388,7 @@
   },
   "MasterVM.styleItems": {
    "kind": "method",
-   "in": "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.WatermarkMasterVM",
+   "in": "@MasterVM.onImagePack",
    "params": [
     "java.util.ArrayList",
     "int[]",
@@ -4235,23 +4414,6 @@
    "ret": "boolean",
    "strings": [
     "FilterInfoRecoverGate"
-   ]
-  },
-  "ColorPaletteMode": {
-   "kind": "method",
-   "static": true,
-   "params": [],
-   "ret": "boolean",
-   "calledBy": [
-    "@FilterRecoverGate"
-   ]
-  },
-  "ColorPaletteMode.lazy": {
-   "kind": "field",
-   "static": true,
-   "type": "kotlin.Lazy",
-   "readBy": [
-    "@ColorPaletteMode"
    ]
   },
   "Config.getBoolean": {
@@ -4351,19 +4513,10 @@
    "params": [],
    "ret": "java.io.InputStream"
   },
-  "StyleSource": {
-   "kind": "class",
-   "interfaceOf": "@AssetStyleSource"
-  },
   "AssetStyleSource.name": {
    "kind": "field",
    "in": "@AssetStyleSource",
    "type": "java.lang.String"
-  },
-  "StyleLoader.resolve": {
-   "kind": "method",
-   "params": ["@StyleSource"],
-   "ret": "@StyleSource"
   },
   "Section.refreshStyles": {
    "kind": "method",
@@ -4455,8 +4608,7 @@
    "kind": "class",
    "fieldTypes": [
     "com.coui.appcompat.toolbar.COUIToolbar",
-    "androidx.lifecycle.LifecycleOwner",
-    "kotlin.jvm.functions.Function1"
+    "androidx.lifecycle.LifecycleOwner"
    ]
   },
   "SortMenu.configure": {
@@ -4519,7 +4671,12 @@
   "SortMenu.callback": {
    "kind": "field",
    "in": "@SortMenu",
-   "type": "kotlin.jvm.functions.Function1"
+   "readBy": [
+    "@SortMenu.select"
+   ],
+   "notReadBy": [
+    "@SortMenu.refresh"
+   ]
   },
   "SortVm.setSort": {
    "kind": "method",
@@ -4588,10 +4745,10 @@
   },
   "MasterVM.photoSupports": {
    "kind": "method",
-   "in": "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.WatermarkMasterVM",
+   "in": "@MasterVM.onImagePack",
    "static": true,
    "params": [
-    "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.WatermarkMasterVM",
+    "@MasterVM.onImagePack",
     "int"
    ],
    "ret": "boolean"
@@ -4602,19 +4759,31 @@
     "WatermarkContent(make="
    ]
   },
+  "Gallery.ability": {"kind":"method","in":"com.oplus.gallery.framework.app.GalleryApplication","params":["java.lang.Class"],"ret":"java.lang.AutoCloseable"},
+  "Gallery.manager": {"kind":"field","in":"com.oplus.gallery.framework.app.GalleryApplication","readBy":["@Gallery.ability"]},
+  "GalleryManager": {"kind":"class","typeOf":"@Gallery.manager"},
+  "Gallery.broker": {"kind":"field","in":"@GalleryManager","readBy":["@Gallery.ability"]},
+  "PictureWatermark.query": {"kind":"method","params":["android.os.Bundle"],"ret":"android.os.Bundle","strings":["PictureWatermarkOperator","watermark_result"]},
+  "Operating.action": {"kind":"method","name":"invoke","strings":["OperatingVM/Action"],"numbers":[300],"params":["java.lang.Object","java.lang.Object"]},
+  "Editor.send": {"kind":"method","static":true,"params":[null,"java.lang.String","java.lang.Object[]"],"ret":"void","calledBy":["@Operating.action"]},
+  "Editor.detect": {"kind":"method","in":"com.oplus.gallery.photoeditor.editingvvm.EditingVM","static":true,"strings":["DetectingVM/DetectAll"]},
+  "Editor.input": {"kind":"method","in":"com.oplus.gallery.photoeditor.editingvvm.EditingVM","strings":["InputArgumentsVM/ParametricDataSource","InputArgumentsVM/IsOliveFile"]},
+  "Editor.bus": {"kind":"field","in":"com.oplus.gallery.photoeditor.editingvvm.EditingVM","readBy":["@Editor.detect","@Editor.input"],"static":false},
+  "Operating.describeEvent": {"kind":"method","name":"toString","strings":["OperatingActionEvent(id="]},
+  "Operating.event": {"kind":"class","ownerOf":"@Operating.describeEvent"},
+  "MasterVM.remove": {"kind":"method","in":"@MasterVM.onImagePack","strings":["[refreshNonWatermarkUI] withoutWatermarkBitmap is null or hasEmitWatermarkRecord="]},
   "MasterVM.onImagePack": {
    "kind": "method",
-   "in": "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.WatermarkMasterVM",
    "strings": [
     "[addWatermarkForStyleSync] styleId:"
    ]
   },
   "MasterVM.applyStyle": {
    "kind": "method",
-   "in": "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.WatermarkMasterVM",
+   "in": "@MasterVM.onImagePack",
    "static": true,
    "params": [
-    "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.WatermarkMasterVM",
+    "@MasterVM.onImagePack",
     "java.lang.String",
     "com.oplus.gallery.framework.abilities.watermark.masterstyle.WatermarkMasterStyle",
     null,
@@ -4622,17 +4791,6 @@
     "int"
    ],
    "ret": "void"
-  },
-  "StyleData.source": {
-   "kind": "method",
-   "in": "com.oplus.gallery.framework.abilities.watermark.util.WatermarkStyleDataProcessor",
-   "static": true,
-   "params": [
-    "java.lang.String"
-   ],
-   "invokes": [
-    "Lcom/oplus/gallery/framework/abilities/watermark/masterstyle/WatermarkMasterStyle$Companion;->getStyleFileNameById(Ljava/lang/String;)Ljava/lang/String;"
-   ]
   },
   "Editing.container": {
    "kind": "field",

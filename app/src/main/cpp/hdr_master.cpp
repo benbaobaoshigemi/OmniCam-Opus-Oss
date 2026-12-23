@@ -24,7 +24,6 @@ namespace hdr_master {
 namespace {
 
 constexpr const char *kTag = "HdrMaster";
-constexpr double kGainMapMax = 5.0;
 
 struct NativeHandle {
     int version, numFds, numInts;
@@ -98,9 +97,9 @@ int detectP010Shift(const uint8_t *yBase, int w, int h, int stride) {
 
 }  // namespace
 
-void afterMasterTransform(void *in, void *out, void *param, void *bufs) {
+void afterMasterTransform(void *in, void *out, void *param, void *bufs, bool quick) {
     if (!in || !out || !param || !bufs) return;
-    const std::shared_ptr<const mastercolor::HdrTail> tail = masterColorHdrTail();
+    const std::shared_ptr<const mastercolor::HdrTail> tail = masterColorHdrTail(quick);
     if (!tail) return;
     const double peak = tail->peak();
 
@@ -143,7 +142,7 @@ void afterMasterTransform(void *in, void *out, void *param, void *bufs) {
 
     const int shift = detectP010Shift(inBase, gi.w, gi.h, gi.stride);
     const double invMax = 1.0 / 1023.0;
-    const double invLogGainMax = 1.0 / std::log(kGainMapMax);
+    const double invLogGainMax = hasGain ? 1.0 / std::log(masterColorGainMapMax(tail->gainMapMax())) : 0.0;
     const int bxCount = gi.w / 2;
     const int byCount = gi.h / 2;
 

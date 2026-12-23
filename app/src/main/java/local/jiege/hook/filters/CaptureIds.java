@@ -19,14 +19,18 @@ public final class CaptureIds {
 
     private CaptureIds() {}
 
-    public static synchronized void apply(ClassLoader loader) {
+    public static void apply(ClassLoader loader) {
+        apply(loader, java.util.List.of(FilterCore.get(FilterScope.NORMAL), FilterCore.get(FilterScope.MASTER)));
+    }
+
+    static synchronized void apply(ClassLoader loader, Iterable<FilterCore> catalogs) {
         try {
             Class<?> helper = XposedHelpers.findClass("com.oplus.camera.filter.FilterHelper", loader);
             @SuppressWarnings("unchecked") Map<String, Integer> ids =
                 (Map<String, Integer>) XposedHelpers.getStaticObjectField(helper, "sFilterPathConvertMap");
             int mapped = 0;
-            for (FilterScope scope : FilterScope.values()) {
-                for (FilterEntry entry : FilterCore.get(scope).entries()) {
+            for (FilterCore catalog : catalogs) {
+                for (FilterEntry entry : catalog.entries()) {
                     if (entry.captureIdFrom == null) {
                         // Own ID (X10 ones are added by X10FilterPort).
                         if (entry.source != FilterEntry.Source.X10_PORT && ids.get(entry.id) == null) {

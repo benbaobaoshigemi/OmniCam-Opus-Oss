@@ -47,7 +47,7 @@ final class LeicaM10rStyle extends MasterStyle {
     private static final Param[] ALL_PARAMS = LeicaWb.concat(COLOR_PARAMS, WB_KELVIN);
 
     LeicaM10rStyle() {
-        super(18, "M10-R", "徕卡 M10-R 色彩与影调");
+        super(MasterStyles.STYLE_LEICA_M10R, "M10-R", "徕卡 M10-R 色彩与影调");
     }
 
     @Override public Choice[] choices() {

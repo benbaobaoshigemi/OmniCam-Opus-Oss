@@ -55,17 +55,8 @@ bool captureDumpWrite(const std::string &path, const void *data, size_t size) {
 }
 
 void onLibraryLoadedForCaptureDump(HookFunction hook, const char *name, void *handle) {
-    static bool hybrid = false;
-    static bool quick = false;
-    if (!hybrid && strstr(name, "libOPAlgoCamHybridRaw.so")) {
-        hybrid = true;
-        installCcmDump(hook, handle, false);
-    }
-    if (!quick && strstr(name, "libOPAlgoCamHybridRawQuick.so")) {
-        quick = true;
-        installCcmDump(hook, handle, true);
-    }
-    installHdrtDump(hook, name, handle);
+    if (strstr(name, "libOPAlgoCamHybridRaw.so")) installCcmDump(hook, handle, false);
+    if (strstr(name, "libOPAlgoCamHybridRawQuick.so")) installCcmDump(hook, handle, true);
 }
 
 extern "C" JNIEXPORT void JNICALL

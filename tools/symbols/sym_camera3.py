@@ -107,11 +107,6 @@ add(
  Lut3d__update=M(**{"in": L3D}, params=[], ret="void", strings=["updateBasicToneData, palette branch skip process, capModeName: "]),
 )
 
-# AI 灵感构图 (AiComposition): the engine helper is an SDK class; its processor is the one method feeding it frames
-AIH = "com.oplus.ocs.camera.OplusAICompositionHelper"
 add(
- AiCompositionHelper=K(name=AIH),
- AiCompositionHelper__feed=M(ret="void", invokes=[f"L{AIH.replace('.', '/')};->runCompositionStreaming(Landroid/hardware/HardwareBuffer;L{AIH.replace('.', '/')}$CompositionStreamCallback;)Z"]),
  LivePhoto__autoOn=M(params=[DK], ret="boolean", strings=["livePhoto closed by user click, no need turn on", "livePhoto closed by restore default, no need turn on"]),
- HardwareBufferUtils__copyToBitmap=M(**{"in": "com.oplus.camera.common.utils.HardwareBufferUtils"}, name="copyHardwareBufferToBitmap", params=["android.hardware.HardwareBuffer", "android.graphics.Bitmap"], ret="void"),
 )

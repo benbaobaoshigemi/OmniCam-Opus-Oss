@@ -24,8 +24,6 @@ def main():
         import refs  # noqa: E402
         photon = args.photon or refs.PHOTONCAMERA
         assets = photon / "app/src/main/assets"
-        import firmware_engines
-        firmware_engines.pack(assets, args.out)
         import m9_engine
         m9_engine.pack(refs.M9_UPD, refs.ADOBE_CAMERA_RAW / "CameraProfiles/Adobe Standard/M9 Digital Camera Adobe Standard.dcp", args.out / "leica_m9.bin")
         import m240_engine

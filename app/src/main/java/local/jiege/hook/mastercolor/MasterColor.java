@@ -1,6 +1,8 @@
 package local.jiege.hook.mastercolor;
 
+import local.jiege.hook.modestate.CameraMode;
 import android.hardware.camera2.CaptureResult;
+import android.os.SystemClock;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.content.Context;
@@ -20,7 +22,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
@@ -28,24 +29,23 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Lut3dInvalidate;
-import local.jiege.hook.common.Settings;
 import local.jiege.hook.common.Symbols;
 import local.jiege.hook.softlight.SoftLight;
 import local.jiege.settings.LogLutStore;
+import local.jiege.settings.LogStyle;
+import local.jiege.settings.NikonStyle;
+import local.jiege.settings.NikonRecipes;
+import local.jiege.catalog.MasterLookCatalog;
 import local.jiege.settings.MasterAlign;
 import local.jiege.settings.MasterFilterContract;
-import local.jiege.settings.MasterStyle;
-import local.jiege.settings.MasterStyles;
 import local.jiege.settings.ModuleSettings;
 
 /**
  * Master colour (大师色彩), Java half: live look tables (HNCS, Lumix, film, ...) in place of the master LMT.
  * The capture half and the baker are native (master_color.cpp, master_core.cpp, gr_basictone.cpp).
  *
- * Selection: the module setting (MasterStyles, 大师色彩 page) is mirrored to files/jiege/mastercolor/look,
- * which the native capture hooks read per frame; "oppo" restores the stock master LMT. In blend mode
- * the look file also carries the tone and colour weights (percent); blend mode has no "oppo" family,
- * and 0 % / 0 % keeps nothing of the look, so it is written as "oppo".
+ * Capture selections are indexed by elapsed realtime, the sensor timestamp clock on this device.
+ * A zero-weight blend and the stock look both select "oppo".
  *
  * Preview: master preview runs the stock LMTLut (the same table as capture) through CombineLut, so
  * its codes carry the capture encoding; the physical sensor calibration, CCT and CCM define each table. The latest
@@ -53,7 +53,7 @@ import local.jiege.settings.ModuleSettings;
  * written to files/jiege/mastercolor/live/p.../key.bin and CombineLutHelper.init is pointed there. The
  * native path hooks bake the table on the first LMTLut read. A key is exact (CCT and matrix as the frame reports
  * them); the table in use is replaced when the exact tables of the two keys differ by more than
- * PREVIEW_DISTANCE_CODES (native previewDistance), so the preview stays within that of the capture.
+ * PREVIEW_DISTANCE_CODES, so the preview stays within that of the capture.
  */
 public final class MasterColor {
     private static final String TAG = "MasterColor";
@@ -68,40 +68,56 @@ public final class MasterColor {
     // the mid-tone and highlight nodes of the table), measured on the exact tables of the two keys.
     private static final double PREVIEW_DISTANCE_CODES = 16;
     private static final int KEY_SETTINGS_OFFSET = 64;   // MCOLKEYA: magic, path, cct, 9 matrix floats, 3 AWB gains, then the look settings
-    // The settings are re-read at most this often; the page applies a change without restarting the camera, so this is the wait.
-    private static final long SETTING_INTERVAL_MS = 100;
 
     private static final CaptureResult.Key<Integer> AWB_CCT = key("org.quic.camera2.statsconfigs.AWBFrameControlCCT", Integer.class);
     // The camera AEC's result of the frame; the native side takes the Leica AWB's BV from it (aecFrameBv, kAecFrameInfoTag).
     private static final CaptureResult.Key<byte[]> AEC_FRAME_INFO = key("com.qti.stats.internal.perFrame.frameControl.AECFrameInfo", byte[].class);
 
-    private static volatile boolean enabled = true;
-    private static volatile String look;
-    private static volatile int tonePercent = 100;
-    private static volatile int colourPercent = 100;
-    /** The look style's own settings by name, in the style's units (mastercolor::Key::params); sorted for stable keys. */
-    private static volatile Map<String, Float> styleParams = Collections.emptyMap();
-    private static volatile long settingCheckedAt;
-    private static volatile boolean inMaster;
-
-    public static boolean inMaster() {
-        return inMaster;
+    // One committed colour selection; request/result publication is a separate mode-scoped state.
+    private static volatile MasterPreviewSelection selection;
+    private static final PreviewSession<PreviewTable> PREVIEW = new PreviewSession<>();
+    private static final PreviewAppliedReporter APPLIED = new PreviewAppliedReporter(ROOT);
+    private static final String UPLOAD_CONTEXT = "mastercolor.upload";
+    private record PreviewTable(Request frame, String dir, String plainLook, byte[] key, float[] nodes) {}
+    private record LoadedTable(PreviewSession.Stamp stamp, String dir, String plainLook, long uploadId) {}
+    private static long nextUploadId; // allocated under MasterColor.class for each real host load attempt
+    private static final class LoadAttempt {
+        final LoadedTable table;
+        boolean alreadyUploaded;
+        LoadAttempt(LoadedTable table) { this.table = table; }
     }
+    private static final ThreadLocal<LoadAttempt> LOADING = new ThreadLocal<>();
+    private static volatile LoadedTable loaded;
     private static volatile Object manager;
     private static volatile Object[] lastLoadArgs;
     private static long previewResultAt;
     private static String candidateCameraId;
     private static long candidateSince;
 
+    public static boolean inMaster() {
+        return PREVIEW.active();
+    }
+
+    private static boolean enabled() {
+        MasterPreviewSelection active = selection;
+        return active != null && !"oppo".equals(active.id);
+    }
+
     // Current source metadata and its preview directory.
     private static String keyIdentity;
-    private static byte[] previewKey;
     private static final Map<String, String> lenses = new HashMap<>();
-    private static volatile String previewDir;
-    private static volatile String loadedDir;
-    // When the preview last got a new table (the render thread uploaded it), and when the setting it answers changed.
-    private static volatile long changeNanos, reloadedNanos, reportedChange;
-    private static volatile String appliedDir;
+    private static native void nativeSetCaptureOptions(boolean accelerated, int quality);
+    private static native void nativeSetAppliedPlainPreviewLook(String look, long uploadId);
+
+    /** Negative: outside Master mode. Zero: normal Master lookup. Positive: this exact plain-address combine. */
+    public static long previewCombineUploadId() {
+        // The host may combine synchronously inside load, before the table is committed.
+        LoadAttempt attempt = LOADING.get();
+        LoadedTable table = attempt == null ? loaded : attempt.table;
+        long session = PREVIEW.activeSession();
+        if (session < 0) return -1;
+        return table != null && table.stamp.session() == session && !table.plainLook.isEmpty() ? table.uploadId : 0;
+    }
     // The camera's own EV (exposure compensation) in stops, from the preview results.
     private static volatile float cameraEv;
     private static volatile float lastLoggedEv = Float.NaN;
@@ -109,41 +125,36 @@ public final class MasterColor {
     private static boolean evMissingReported;
     // A film's exact lattice takes a moment to build; until it is ready the preview asks for a coarse stand-in (setting "exact" = 0).
     private static volatile boolean exactReady = true;
-    private static volatile java.util.concurrent.ExecutorService appliedWriter;
-    private static volatile int generation;   // bumped by every look change; a request of an older one is not published
-    private static volatile float[] latestAwbSamples;
-    private static volatile long latestAwbSampleAt;
-    // Worker-only state for the Leica preview auto white balance: smoothing and deduplication.
+    private record AwbSample(float[] windows, long atMs) {}
+    private static AwbSample pendingAwbSamples;
+    private static long latestAwbSampleAt;
+    // Worker-only state for Leica preview auto white balance.
     private static final LeicaAwbSmoother awbSmoother = new LeicaAwbSmoother();
-    private static byte[] publishedAwbKey;
-    private static int publishedAwbGen = -1;
-    private static String publishedAwbLens;
     private static int smootherModel;   // the camera model the smoother's history belongs to (worker only)
+    private static long smootherSession = -1;
     private static int sampledModel;    // the camera model the sampler last ran for (syncAwbSampler)
 
-    // Preview table worker: one thread. Requests queued while a table is baking are reduced to the latest; a table
-    // that is baking always finishes and is published (the preview then follows the newest within one bake), and it is
-    // baked before it is published, so the camera never waits for a bake.
-    private static final class Request {
-        final int generation, cct;
-        final float[] ccm, gain;
-        final String look, lens;
-        final int tone, colour;
-        final Map<String, Float> params;
-        final boolean leicaAwb;
-        final float[] awbSamples;
-        final byte[] aecFrameInfo;
-        Request(int generation, int cct, float[] ccm, float[] gain, String look, int tone, int colour, Map<String, Float> params,
-                String lens, boolean leicaAwb, float[] awbSamples, byte[] aecFrameInfo) {
-            this.generation = generation; this.cct = cct; this.ccm = ccm; this.gain = gain; this.look = look;
-            this.tone = tone; this.colour = colour; this.params = params; this.lens = lens;
-            this.leicaAwb = leicaAwb; this.awbSamples = awbSamples; this.aecFrameInfo = aecFrameInfo;
+    // One worker coalesces pending frames. Only this session and selection may publish.
+    private static final LatestPreviewWork<Request> WORK = new LatestPreviewWork<>(
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread thread = new Thread(r, "MasterColorWorker");
+                thread.setDaemon(true);
+                return thread;
+            }), request -> {
+                try {
+                    process(request);
+                } catch (Throwable error) {
+                    Log.e(TAG, "preview table", error);
+                }
+            });
+
+    private record Request(PreviewSession.Stamp stamp, int cct, float[] ccm, float[] gain,
+            String look, int tone, int colour, Map<String, Float> params, String lens,
+            boolean leicaAwb, AwbSample awbSamples, byte[] aecFrameInfo) {
+        static Request clear(PreviewSession.Stamp stamp) {
+            return new Request(stamp, 0, null, null, null, 0, 0, null, null, false, null, null);
         }
     }
-    private static final Request CLEAR = new Request(0, 0, null, null, null, 0, 0, null, null, false, null, null);
-    private static final Object QUEUE = new Object();
-    private static Request pending;
-    private static Thread worker;
     private static final long LENS_RETRY_MS = 2000;
     private static final Map<String, Long> lensFailedAt = new HashMap<>();
 
@@ -158,10 +169,9 @@ public final class MasterColor {
     public static void installCamera(ClassLoader classLoader) {
         new File(LIVE).mkdirs();
         syncFilmData();
-        warmCurrentLook();
+        Log.guard(TAG, "capture metadata", MasterPresetWriter::install);
         Log.guard(TAG, "master colour preview LUT", () -> hookPreviewLut(classLoader));
-        Log.guard(TAG, "master colour preview results", MasterColor::hookResults);
-        Log.guard(TAG, "master colour mode", () -> hookModeSwitch());
+        CameraMode.onEnter(MasterColor::enterMode);
         Log.guard(TAG, "master colour applied", MasterColor::hookApplied);
         MasterPhysicalVignette.installCamera(classLoader);
         LeicaAwbSampler.installCamera();
@@ -177,21 +187,21 @@ public final class MasterColor {
         }
     }
 
-    private static byte[] readBundledFilmData() throws Exception {
-        InputStream in = MasterColor.class.getClassLoader().getResourceAsStream("assets/fotufilm.bin");
+    private static byte[] readAsset(String name) throws Exception {
+        InputStream in = MasterColor.class.getClassLoader().getResourceAsStream("assets/" + name);
         if (in != null) return readStream(in);
         String path = Symbols.modulePath();
         if (path == null) return null;
         try (ZipFile apk = new ZipFile(path)) {
-            ZipEntry entry = apk.getEntry("assets/fotufilm.bin");
+            ZipEntry entry = apk.getEntry("assets/" + name);
             return entry == null ? null : readStream(apk.getInputStream(entry));
         }
     }
 
     /** Keeps files/jiege/mastercolor/fotufilm.bin aligned with the installed APK's bundled engine data. */
-    private static void syncFilmData() {
+    private static synchronized void syncFilmData() {
         try {
-            byte[] bundled = readBundledFilmData();
+            byte[] bundled = readAsset("fotufilm.bin");
             if (bundled == null || bundled.length == 0) return;
             File target = new File(ROOT, "fotufilm.bin");
             if (target.isFile() && target.length() == bundled.length) {
@@ -200,12 +210,15 @@ public final class MasterColor {
             }
             File dir = target.getParentFile();
             if (dir != null && !dir.isDirectory() && !dir.mkdirs()) return;
-            File tmp = new File(ROOT, "fotufilm.bin." + android.os.Process.myPid() + ".tmp");
-            try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(bundled);
+            File tmp = File.createTempFile("fotufilm-", ".tmp", dir);
+            try {
+                java.nio.file.Files.write(tmp.toPath(), bundled);
+                java.nio.file.Files.move(tmp.toPath(), target.toPath(),
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                Log.i(TAG, "fotufilm.bin synced (" + bundled.length + " bytes)");
+            } finally {
+                java.nio.file.Files.deleteIfExists(tmp.toPath());
             }
-            if (tmp.renameTo(target)) Log.i(TAG, "fotufilm.bin synced (" + bundled.length + " bytes)");
-            else tmp.delete();
         } catch (Throwable error) {
             Log.e(TAG, "sync fotufilm.bin", error);
         }
@@ -214,21 +227,21 @@ public final class MasterColor {
     /**
      * Mirrors the LOG engine's imported LUTs (LogLutStore, in the settings app's LSPosed preferences directory) into
      * files/jiege/mastercolor/user, where the native style reads them. A LUT id is never reused, so one of the same size is
-     * the same file; the ones no longer imported are removed. Every setting change restarts the camera, so once per process.
+     * the same file; the ones no longer imported are removed. Refresh imported files before publishing their recipes.
      */
-    private static void syncLogLuts() {
+    private static synchronized void syncUserLooks() {
         File dir = new File(ROOT, "user");
         File settings;
         try {
             File prefs = new de.robv.android.xposed.XSharedPreferences(MasterFilterContract.MODULE_PACKAGE, ModuleSettings.FILE).getFile();
             settings = prefs == null ? null : prefs.getParentFile();
         } catch (Throwable error) {
-            Log.e(TAG, "LOG LUTs: settings directory unavailable", error);
+            Log.e(TAG, "User looks: settings directory unavailable", error);
             return;
         }
         if (settings == null || (!dir.isDirectory() && !dir.mkdirs())) return;
         java.util.Set<String> wanted = new java.util.HashSet<>();
-        File[] sources = settings.listFiles((d, name) -> name.startsWith(LogLutStore.LUT_PREFIX) && !name.endsWith(".tmp"));
+        File[] sources = settings.listFiles((d, name) -> (name.startsWith(LogLutStore.LUT_PREFIX) || name.startsWith(NikonRecipes.PREFIX)) && !name.endsWith(".tmp"));
         for (File source : sources == null ? new File[0] : sources) {
             wanted.add(source.getName());
             File target = new File(dir, source.getName());
@@ -239,7 +252,7 @@ public final class MasterColor {
                 for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
             } catch (Throwable error) {
                 temp.delete();
-                Log.e(TAG, "LOG LUT copy failed " + source.getName(), error);
+                Log.e(TAG, "User look copy failed " + source.getName(), error);
                 continue;
             }
             if (!temp.renameTo(target)) temp.delete();
@@ -248,38 +261,28 @@ public final class MasterColor {
         for (File file : existing == null ? new File[0] : existing) if (!wanted.contains(file.getName())) file.delete();
     }
 
-    /**
-     * The camera starts a moment before its first preview frame reaches the baker: a look that has to prepare something from its
-     * settings alone (a film's lattice) does it now, in the background, instead of on the first frame.
-     */
-    private static void warmCurrentLook() {
-        Thread thread = new Thread(() -> {
-            try {
-                syncLogLuts();
-                syncSetting(); // reads the settings and warms the look they name
-            } catch (Throwable error) {
-                Log.e(TAG, "warm", error);
-            }
-        }, "MasterColorWarmStart");
-        thread.setDaemon(true);
-        thread.setPriority(Thread.MIN_PRIORITY);
-        thread.start();
-    }
+    // Foreground lookup can bake any file the background worker has not reached yet.
+    private static final java.util.concurrent.ExecutorService FILTER_ASSET_WORK =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "MasterFilterAssets");
+                t.setDaemon(true);
+                t.setPriority(Thread.MIN_PRIORITY);
+                return t;
+            });
 
     /** Lets the native style prepare for `id` with these settings in the background (a new selection while the camera runs, too). */
     private static void warm(String id, Map<String, Float> params, boolean background) {
         if ("oppo".equals(id)) return;
         Thread thread = new Thread(() -> {
             try {
-                float[] identity = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-                nativeWarm(keyBytes(5000, identity, NO_GAIN, id, 100, 100, params, "main23"), background);
+                nativeWarm(selectionKey(id, 100, 100, params), background);
                 synchronized (MasterColor.class) {
                     // The exact lattice is ready: ask for the exact table (a different key) at the next preview result.
-                    if (id.equals(look) && sameSelection(params, styleParams) && !exactReady) {
+                    MasterPreviewSelection active = selection;
+                    if (active != null && id.equals(active.id) && MasterPreviewSelection.sameSelection(params, active.params) && !exactReady) {
                         exactReady = true;
-                        keyIdentity = null;
-                        previewResultAt = 0;
-                        ++generation;
+                        invalidateChoice(true);
+                        if (inMaster() && lastSource != null) requestPreview(lastSource);
                     }
                 }
             } catch (Throwable error) {
@@ -294,6 +297,47 @@ public final class MasterColor {
     private static native void nativeWarm(byte[] key, boolean background);
     private static native void nativeSetPreviewAwb(int x, int y);
     private static native int[] nativeSolveAwbPreview(byte[] key, float[] samples, byte[] aecFrameInfo);
+    private static native void nativeClearFilters();
+    private static native boolean nativeInstallFilters(byte[] header, String[] ids, byte[][] keys);
+    private static native void nativeWarmFilters();
+    private static native void nativeTemperature(int kelvin);
+
+    private static boolean hasUserLooks(int engine) {
+        return LogStyle.isLog(engine) || engine == NikonStyle.INDEX;
+    }
+
+    /** Publish every recipe together, before the host can resolve the new catalogue. */
+    public static void installFilters(MasterLookCatalog pages, int first) {
+        if (pages == null) {
+            nativeClearFilters();
+            return;
+        }
+        if (hasUserLooks(pages.getEngine())) syncUserLooks();
+        byte[] header;
+        try {
+            header = readAsset("mslut_header.bin");
+        } catch (Exception error) {
+            throw new IllegalStateException("Cannot read filter header", error);
+        }
+        int count = pages.getTokens().length;
+        String[] ids = new String[count];
+        byte[][] keys = new byte[count][];
+        // Native warm-up consumes exactly the same recipes as foreground lookup.
+        for (int i = 0; i < count; ++i) {
+            int page = (first + i) % count;
+            MasterPresetSettings values = new MasterPresetSettings(pages.snapshot(page));
+            MasterPreviewSelection filter = MasterPreviewSelection.render(values);
+            Map<String, Float> params = new TreeMap<>(filter.style.settings(values));
+            if (pages.getEngine() == NikonStyle.INDEX) params.put("nikon_filter", 1f);
+            else if (values.get(MasterAlign.exposureModeKey(pages.getEngine())) == MasterAlign.MODE_ALIGN)
+                params.put("exposure", filter.params.get("exposure"));
+            ids[i] = pages.filterId(page);
+            keys[i] = selectionKey(filter.id, 100, 100, params);
+        }
+        if (header == null || !nativeInstallFilters(header, ids, keys))
+            throw new IllegalStateException("Cannot install filter recipes for " + pages.getEngineName());
+        FILTER_ASSET_WORK.execute(MasterColor::nativeWarmFilters);
+    }
 
     /** The camera whose own AWB the look asks for (wb = 2): 0 none, 1 M9, 2 M240, 3 M10-R (leica_capture.cpp leicaAwbModel). */
     private static int leicaAwbModel(String id, Map<String, Float> params) {
@@ -304,320 +348,320 @@ public final class MasterColor {
     }
 
     private static void syncAwbSampler() {
-        final int model = inMaster && enabled ? leicaAwbModel(look, styleParams) : 0;
+        MasterPreviewSelection active = selection;
+        final int model = inMaster() && active != null && enabled() ? leicaAwbModel(active.id, active.params) : 0;
         // Windows of another camera model are not this model's: drop them, the next sample is the first of the new model.
         if (model != sampledModel) {
             sampledModel = model;
-            latestAwbSamples = null;
+            pendingAwbSamples = null;
             latestAwbSampleAt = 0;
         }
         LeicaAwbSampler.setActive(model);
     }
 
-    static void onPreviewAwbSample(float[] samples) {
-        latestAwbSamples = samples;
-        latestAwbSampleAt = System.currentTimeMillis();
+    static synchronized void onPreviewAwbSample(float[] samples, long atMs, int model, long serial) {
+        if (!inMaster() || model != sampledModel || !LeicaAwbSampler.isCurrent(model, serial)) return;
+        latestAwbSampleAt = atMs;
+        pendingAwbSamples = new AwbSample(samples, atMs);
     }
 
     // ---------------------------------------------------------------- switch
-    /** Line 1 look, lines 2 and 3 the blend weights in percent, then one "name value" line per style setting (master_color.cpp masterColorLook). */
-    private static void writeLookFile(String id, int tone, int colour, Map<String, Float> params) {
-        try {
-            File tmp = new File(ROOT, "look.tmp");
-            try (FileOutputStream out = new FileOutputStream(tmp)) {
-                StringBuilder text = new StringBuilder(id).append('\n').append(tone).append('\n').append(colour);
-                for (Map.Entry<String, Float> entry : params.entrySet())
-                    text.append('\n').append(entry.getKey()).append(' ').append(String.format(Locale.ROOT, "%.4f", entry.getValue()));
-                out.write(text.toString().getBytes(StandardCharsets.US_ASCII));
-            }
-            if (!tmp.renameTo(new File(ROOT, "look"))) Log.i(TAG, "look file rename failed");
-        } catch (Throwable error) {
-            Log.e(TAG, "look file", error);
-        }
+    // Frame-independent settings use the same key encoding as preview and warm-up.
+    private static byte[] selectionKey(String id, int tone, int colour, Map<String, Float> params) {
+        float[] identity = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        return keyBytes(5000, identity, NO_GAIN, id, tone, colour, params, "main23");
     }
 
-    /** Whether two settings maps name the same LUT table selection: equal in everything except exposure and the optical vignette. */
-    private static boolean sameSelection(Map<String, Float> a, Map<String, Float> b) {
-        if (a.size() != b.size()) return false;
-        for (Map.Entry<String, Float> entry : a.entrySet()) {
-            String key = entry.getKey();
-            if ("exposure".equals(key) || "vignette".equals(key) || "vig_k".equals(key) || "vig_f".equals(key)) continue;
-            if (!entry.getValue().equals(b.get(key))) return false;
-        }
-        return true;
+    private static byte[] lastPreset;
+    private static native boolean nativeSelect(int boot, long processStart, long since, byte[] key);
+    private static native void nativeEndSelection(int boot, long since);
+    private static int bootCount = -1;
+
+    static Object stripFrame() {
+        PreviewTable table = PREVIEW.value();
+        return table == null ? null : table.frame;
     }
 
-    private static boolean sameExposure(Map<String, Float> a, Map<String, Float> b) {
-        Float ea = a.get("exposure");
-        Float eb = b.get("exposure");
-        return ea == null ? eb == null : ea.equals(eb);
+    static String stripTable(Object frame, Map<String, ?> settings) {
+        Request r = (Request) frame;
+        if (!PREVIEW.isSession(r.stamp)) return null;
+        MasterPreviewSelection render = MasterPreviewSelection.render(new MasterPresetSettings(settings));
+        Map<String, Float> params = stripParams(r, render.params);
+        byte[] key = keyBytes(r.cct, r.ccm, r.gain, render.id, render.tone, render.colour, params, r.lens);
+        String dir = writeKeyBytes(r.cct, key);
+        return dir != null && new File(dir, "LMTLut0").exists() && PREVIEW.isSession(r.stamp) ? dir : null;
     }
 
-    private static void syncSetting() {
-        long now = System.currentTimeMillis();
-        if (now - settingCheckedAt < SETTING_INTERVAL_MS) return;
-        settingCheckedAt = now;
-        boolean blend = Settings.getInt(ModuleSettings.MASTER_LOOK_MODE) == MasterStyles.MODE_BLEND;
-        MasterStyle style = MasterStyles.byIndex(Settings.getInt(ModuleSettings.MASTER_LOOK));
-        if (blend && !style.blendable()) style = MasterStyles.DEFAULT;
-        MasterStyle.IntLookup selections = Settings::getInt;
-        String id = style.lookId(selections);
-        int tone = blend ? clampPercent(Settings.getInt(ModuleSettings.MASTER_BLEND_TONE)) : 100;
-        int colour = blend ? clampPercent(Settings.getInt(ModuleSettings.MASTER_BLEND_COLOUR)) : 100;
-        if (tone == 0 && colour == 0) id = "oppo";
-        int exposureMode = Settings.getInt(MasterAlign.exposureModeKey(style.index));
-        int offsetCentiEv = Settings.getInt(MasterAlign.exposureKey(style.index));
-        int alignMode = Settings.getInt(MasterAlign.alignKey(style.index));
-        float ev = style.blendable() ? MasterAlign.evFor(id, exposureMode, offsetCentiEv, alignMode) : 0f;
-        if (ev != lastLoggedEv) {
-            lastLoggedEv = ev;
-            Log.i(TAG, "exposure ev=" + ev + " (mode=" + exposureMode + " offset=" + (offsetCentiEv / 100f) + " align=" + alignMode + ")");
+    private static Map<String, Float> stripParams(Request frame, Map<String, Float> settings) {
+        if (!frame.params.containsKey("awb_x")) return settings;
+        Map<String, Float> params = new TreeMap<>(settings);
+        params.put("awb_x", frame.params.get("awb_x"));
+        params.put("awb_y", frame.params.get("awb_y"));
+        return params;
+    }
+
+    /** End the current capture interval once, even if the host takes several frames to bind. */
+    public static synchronized void endSelection() {
+        if (selection == null) return;
+        nativeEndSelection(bootCount, android.os.SystemClock.elapsedRealtimeNanos());
+        selection = null;
+        lastPreset = null;
+        MasterPhysicalVignette.updateFilmSelection(null, null);
+        invalidateChoice(false);
+        syncAwbSampler();
+        if (inMaster()) WORK.submit(Request.clear(PREVIEW.stamp()));
+    }
+
+    /** The host supplies one snapshot for capture, preview and thumbnail selection. */
+    public static synchronized void applySelection(Map<String, ?> snapshot, boolean split, boolean strip) {
+        if (bootCount < 0) {
+            Context app = AndroidAppHelper.currentApplication();
+            if (app == null) return;
+            bootCount = android.provider.Settings.Global.getInt(app.getContentResolver(), android.provider.Settings.Global.BOOT_COUNT, 0);
         }
-        TreeMap<String, Float> params = new TreeMap<>();
-        params.put("exposure", ev);
-        if (style.blendable()) {
-            int wbTemp = Math.max(-800, Math.min(800, Settings.getInt(MasterAlign.wbTempKey(style.index))));
-            int wbTint = Math.max(-50, Math.min(50, Settings.getInt(MasterAlign.wbTintKey(style.index))));
-            if (wbTemp != 0) params.put("wb_temp", (float) wbTemp);
-            if (wbTint != 0) params.put("wb_tint", (float) wbTint);
-        }
-        addParams(params, style.params(selections));
-        params.putAll(style.settings(selections));
-        int vigMode = Settings.getInt(ModuleSettings.MASTER_FILM_VIGNETTE);
-        boolean vigOn;
-        int vigCompInt;
-        if (vigMode == ModuleSettings.VIGNETTE_FOLLOW_ENGINE) {
-            vigOn = Settings.getInt(ModuleSettings.vignetteKey(style.index)) > 0;
-            vigCompInt = vigOn ? Settings.getInt(ModuleSettings.vignetteCompKey(style.index)) : 0;
-        } else {
-            vigOn = vigMode == ModuleSettings.VIGNETTE_ON;
-            vigCompInt = vigOn ? Settings.getInt(ModuleSettings.MASTER_VIGNETTE_LUMA_COMP) : 0;
-        }
-        params.put("vignette", vigOn ? 1f : 0f);
-        float vigComp = (vigOn && style.index != 0 && !"oppo".equals(id))
-            ? Math.max(0f, Math.min(1f, vigCompInt / 100f))
-            : 0f;
-        params.put("vig_comp", vigComp);
-        float[] model = ModuleSettings.vignetteModel(Settings.getInt(ModuleSettings.MASTER_VIGNETTE_STYLE),
-            Settings.getInt(ModuleSettings.MASTER_VIGNETTE_STRENGTH), Settings.getInt(ModuleSettings.MASTER_VIGNETTE_SHAPE));
-        params.put("vig_k", model[0]);
-        params.put("vig_f", model[1]);
-        SoftLight.syncHncsGrain(inMaster);
-        if (id.equals(look) && tone == tonePercent && colour == colourPercent && params.equals(styleParams)) return;
-        writeLookFile(id, tone, colour, params);
-        MasterPhysicalVignette.updateFilmSelection(id, params);
-        if (id.equals(look) && tone == tonePercent && colour == colourPercent && sameSelection(params, styleParams)) {
-            // Only exposure and/or physical vignette moved: keep the film lattice; only exposure requires rebaking the LUT.
-            boolean exposureChanged = !sameExposure(params, styleParams);
-            synchronized (MasterColor.class) {
-                styleParams = params;
-                if (exposureChanged) {
-                    keyIdentity = null;
-                    previewResultAt = 0;
-                    ++generation;
-                }
+        MasterPresetSettings selections = new MasterPresetSettings(snapshot);
+        Object acceleration = snapshot.get(ModuleSettings.MASTER_CAPTURE_ACCELERATION);
+        nativeSetCaptureOptions(acceleration == null ? ModuleSettings.defaultValue(ModuleSettings.MASTER_CAPTURE_ACCELERATION)
+                : (Boolean) acceleration, selections.get(ModuleSettings.MASTER_IMAGE_QUALITY));
+        MasterPreviewSelection next = MasterPreviewSelection.baseRender(selections, split);
+        MasterPreviewSelection previous = selection;
+        SoftLight.syncMasterFilmGrain(inMaster(), snapshot);
+        byte[] raw = selections.encode(next.style);
+        boolean sameRender = next.sameStyle(previous) && next.params.equals(previous.params);
+        if (sameRender && Arrays.equals(lastPreset, raw)) return;
+        if (!split && hasUserLooks(next.style.index) && (previous == null || !next.sameStyle(previous))) syncUserLooks();
+        publishCaptureSelection(next, raw);
+        lastPreset = raw;
+        if (!sameRender) updatePreviewSelection(previous, next, strip ? (Request) stripFrame() : null);
+    }
+
+    private static void publishCaptureSelection(MasterPreviewSelection next, byte[] raw) {
+        byte[] key = selectionKey(next.id, next.tone, next.colour, next.params);
+        byte[] record = ByteBuffer.allocate(2 + raw.length + key.length).order(ByteOrder.LITTLE_ENDIAN)
+                .putShort((short) raw.length).put(raw).put(key).array();
+        if (!nativeSelect(bootCount, android.os.Process.getStartElapsedRealtime() * 1_000_000L,
+                android.os.SystemClock.elapsedRealtimeNanos(), record))
+            throw new IllegalStateException("Invalid master capture selection");
+    }
+
+    private static void invalidateChoice(boolean keepPreview) {
+        PREVIEW.revise(keepPreview);
+        keyIdentity = null;
+        previewResultAt = 0;
+        WORK.clear();
+    }
+
+    private static void updatePreviewSelection(MasterPreviewSelection previous, MasterPreviewSelection next, Request selectedFrame) {
+        MasterPhysicalVignette.updateFilmSelection(next.id, next.params);
+        boolean exposureOnly = next.sameStyle(previous) && MasterPreviewSelection.sameSelection(next.params, previous.params);
+        selection = next;
+        if (exposureOnly) {
+            // A physical vignette by itself does not need a new table.
+            if (!MasterPreviewSelection.sameExposure(next.params, previous.params)) {
+                invalidateChoice(true);
+                if (inMaster() && lastSource != null) requestPreview(lastSource);
             }
             syncAwbSampler();
             return;
         }
-        final boolean first, keepPreview;
-        synchronized (MasterColor.class) {
-            first = look == null;
-            // Between two looks the table on screen stays until the new one is ready; only the stock look clears the preview.
-            keepPreview = !first && enabled && !"oppo".equals(id) && previewDir != null;
-            look = id;
-            tonePercent = tone;
-            colourPercent = colour;
-            styleParams = params;
-            enabled = !"oppo".equals(id);
-            exactReady = !id.startsWith("film_");
-            keyIdentity = null; // the next result writes a key for the new look
-            previewResultAt = 0;
-            if (!keepPreview) previewDir = null;
-            ++generation;
-        }
+        boolean first = previous == null;
+        // A retained table must use the same input encoding and look.
+        boolean keepPreview = next.sameStyle(previous) && enabled() && PREVIEW.value() != null
+                && previous.params.containsKey("filter_base") == next.params.containsKey("filter_base");
+        exactReady = !next.id.startsWith("film_");
+        invalidateChoice(keepPreview);
         syncAwbSampler();
-        if (!first) changeNanos = System.nanoTime();
-        Log.i(TAG, "master colour " + id + (blend ? " blend tone " + tone + "% colour " + colour + "%" : ""));
-        if (!keepPreview) submit(CLEAR);
-        warm(id, params, first);
+        if (!first) APPLIED.selectionChanged(System.nanoTime());
+        Log.i(TAG, "master colour " + next.id + (next.blend
+                ? " blend tone " + next.tone + "% colour " + next.colour + "%" : ""));
+        if (!keepPreview && inMaster()) WORK.submit(Request.clear(PREVIEW.stamp()));
+        if (enabled() && inMaster() && lastSource != null) {
+            if (selectedFrame != null && PREVIEW.isSession(selectedFrame.stamp)
+                    && selectedFrame.lens.equals(lastSource.lens)) {
+                // Reuse the sensor context which produced the visible thumbnail.
+                previewResultAt = SystemClock.elapsedRealtime();
+                keyIdentity = lastSource.camera;
+                Map<String, Float> selected = stripParams(selectedFrame, next.params);
+                boolean auto = leicaAwbModel(next.id, selected) != 0;
+                WORK.submit(new Request(PREVIEW.stamp(), selectedFrame.cct, selectedFrame.ccm, selectedFrame.gain,
+                        next.id, next.tone, next.colour, selected, selectedFrame.lens, auto, null, null));
+            } else {
+                requestPreview(lastSource);
+            }
+        }
+        warm(next.id, next.params, first);
     }
 
     // ---------------------------------------------------------------- preview LUT
     private static void hookPreviewLut(ClassLoader classLoader) {
         final Symbols symbols = Symbols.get();
-        final ThreadLocal<String> liveDir = new ThreadLocal<>();
+        final String previousLoad = "mastercolor.previousLoad";
+        final String thisLoad = "mastercolor.thisLoad";
         XposedBridge.hookMethod(symbols.method("Lut3d.load"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                syncSetting();
-                manager = param.thisObject;
                 boolean master = MASTER_MODE.equals(param.args[2]);
                 boolean wasMaster = MASTER_MODE.equals(symbols.get("Lut3d.mode", param.thisObject));
-                inMaster = master;
-                MasterPhysicalVignette.setMasterMode(master);
-                SoftLight.syncHncsGrain(master);
-                syncAwbSampler();
-                if (master) lastLoadArgs = param.args.clone();
-                String dir = master && enabled ? previewDir : null;
-                // Entering / leaving master or a new look table invalidates the cached LUT (index -1).
-                if (master != wasMaster || (master && !String.valueOf(dir).equals(String.valueOf(loadedDir)))) {
-                    Lut3dInvalidate.now(param.thisObject, param.args);
+                changeMode(master);
+                LoadedTable next;
+                synchronized (MasterColor.class) {
+                    manager = param.thisObject;
+                    if (master) lastLoadArgs = param.args.clone();
+                    PreviewTable table = master && enabled() ? PREVIEW.value() : null;
+                    next = new LoadedTable(PREVIEW.stamp(), table == null ? null : table.dir,
+                            table == null ? "" : table.plainLook, ++nextUploadId);
                 }
-                if (master) loadedDir = dir;
-                liveDir.set(dir);
+                // Forced change when entering/leaving master, or when the requested table changed.
+                LoadedTable prior = loaded;
+                if (master != wasMaster || (master && !java.util.Objects.equals(next.dir, prior == null ? null : prior.dir))) {
+                    Lut3dInvalidate.invalidateBeforeLoad(param.thisObject, param.args);
+                }
+                LoadAttempt attempt = new LoadAttempt(next);
+                param.setObjectExtra(previousLoad, LOADING.get());
+                param.setObjectExtra(thisLoad, attempt);
+                LOADING.set(attempt);
             }
 
             @Override protected void afterHookedMethod(MethodHookParam param) {
-                liveDir.remove();
+                LoadAttempt attempt = (LoadAttempt) param.getObjectExtra(thisLoad);
+                if (attempt == null) return;
+                LoadAttempt previous = (LoadAttempt) param.getObjectExtra(previousLoad);
+                if (previous == null) LOADING.remove(); else LOADING.set(previous);
+                if (!param.hasThrowable()) {
+                    synchronized (MasterColor.class) {
+                        if (PREVIEW.accepts(attempt.table.stamp)) {
+                            loaded = attempt.table;
+                            // Some hosts upload synchronously from inside load. Do not attribute it to
+                            // the previous table or commit it before the containing load succeeds.
+                            if (attempt.alreadyUploaded) {
+                                APPLIED.reloaded(System.nanoTime());
+                                markUploaded(attempt.table);
+                            }
+                        }
+                    }
+                }
             }
         });
         XposedBridge.hookAllMethods(XposedHelpers.findClass("com.oplus.ocs.camera.CombineLutHelper", classLoader), "init",
             new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    String dir = liveDir.get();
-                    if (dir != null) {
-                        param.args[0] = dir;
-                        Log.i(TAG, "preview LMT " + dir);
+                    if (inMaster()) StripTables.init(param.args);
+                    LoadAttempt attempt = LOADING.get();
+                    LoadedTable next = attempt == null ? null : attempt.table;
+                    if (next != null && next.dir != null && PREVIEW.accepts(next.stamp)) {
+                        param.args[0] = next.dir;
+                        Log.i(TAG, "preview LMT " + next.dir);
                     }
                 }
             });
     }
 
-    /** The settings of `parameters` in the style's units (setting / scale), clamped to the range the UI offers. */
-    private static void addParams(Map<String, Float> params, MasterStyle.Param[] parameters) {
-        for (MasterStyle.Param p : parameters)
-            params.put(p.id, Math.max(p.min, Math.min(p.max, Settings.getInt(p.key))) / (float) p.scale);
-    }
-
-    private static int clampPercent(int percent) {
-        return Math.max(0, Math.min(100, percent));
-    }
-
-    private static void submit(Request request) {
-        synchronized (QUEUE) {
-            pending = request;
-            if (worker == null) {
-                worker = new Thread(MasterColor::workerLoop, "MasterColorWorker");
-                worker.setDaemon(true);
-                worker.start();
-            }
-            QUEUE.notifyAll();
-        }
-    }
-
-    private static boolean superseded() {
-        synchronized (QUEUE) { return pending != null; }
-    }
-
-    private static void workerLoop() {
-        for (;;) {
-            Request request;
-            synchronized (QUEUE) {
-                while (pending == null) {
-                    try { QUEUE.wait(); } catch (InterruptedException ignored) { return; }
-                }
-                request = pending;
-                pending = null;
-            }
-            try {
-                process(request);
-            } catch (Throwable error) {
-                Log.e(TAG, "preview table", error);
-            }
-        }
-    }
-
     private static void process(Request request) throws Throwable {
-        String dir = null;
-        byte[] finalKey = null;
-        if (request != CLEAR) {
-            Map<String, Float> params = request.params;
-            int[] awbPt = null;
-            if (request.leicaAwb) {
-                // Each camera model has its own gain plane: its history is no start for another's.
-                final int model = leicaAwbModel(request.look, params);
-                if (model != smootherModel) {
-                    smootherModel = model;
-                    awbSmoother.reset();
-                }
-            }
-            if (request.leicaAwb && request.awbSamples != null) {
-                byte[] baseKey = keyBytes(request.cct, request.ccm, request.gain, request.look, request.tone, request.colour, params, request.lens);
-                awbPt = nativeSolveAwbPreview(baseKey, request.awbSamples, request.aecFrameInfo);
-                if (awbPt != null && awbPt.length == 2) {
-                    awbPt = awbSmoother.add(awbPt[0], awbPt[1], System.nanoTime());
-                    nativeSetPreviewAwb(awbPt[0], awbPt[1]);
-                    TreeMap<String, Float> withPoint = new TreeMap<>(params);
-                    withPoint.put("awb_x", (float) awbPt[0]);
-                    withPoint.put("awb_y", (float) awbPt[1]);
-                    params = withPoint;
-                }
-            } else if (!request.leicaAwb) {
-                awbSmoother.reset();
-                nativeSetPreviewAwb(-1, -1);
-                publishedAwbKey = null;
-            }
-            finalKey = keyBytes(request.cct, request.ccm, request.gain, request.look, request.tone, request.colour, params, request.lens);
-            if (request.leicaAwb && publishedAwbKey != null && publishedAwbGen == request.generation
-                && request.lens.equals(publishedAwbLens) && nativePreviewDistance(publishedAwbKey, finalKey) <= PREVIEW_DISTANCE_CODES) {
-                return;
-            }
-            dir = writeKeyBytes(request.cct, finalKey);
-            if (dir == null) { clearPreview("preview: key write failed"); return; }
-            // The native path hooks bake a table on the first read of its LMTLut0, here and not on a camera thread.
-            if (superseded()) return;   // a newer table is already asked for: bake that one
-            new File(dir, "LMTLut0").exists();
+        if (!PREVIEW.accepts(request.stamp)) return;
+        if (request.look == null) {
+            awbSmoother.reset();
             synchronized (MasterColor.class) {
-                if (request.generation != generation) return;
-                previewDir = dir;
+                if (!PREVIEW.accepts(request.stamp)) return;
+                nativeSetPreviewAwb(-1, -1);
             }
-            if (request.leicaAwb) {
-                publishedAwbKey = finalKey;
-                publishedAwbGen = request.generation;
-                publishedAwbLens = request.lens;
-            } else {
-                publishedAwbKey = null;
+            reload(request.stamp, null);
+            return;
+        }
+
+        if (smootherSession != request.stamp.session()) {
+            smootherSession = request.stamp.session();
+            smootherModel = 0;
+            awbSmoother.reset();
+        }
+
+        Map<String, Float> params = request.params;
+        int[] awbPt = null;
+        if (request.leicaAwb) {
+            final int model = leicaAwbModel(request.look, params);
+            if (model != smootherModel) {
+                smootherModel = model;
+                awbSmoother.reset();
             }
-            Log.i(TAG, "preview table " + dir + (awbPt != null ? " awb=(" + awbPt[0] + "," + awbPt[1] + ")" : ""));
+            if (request.awbSamples != null) {
+                byte[] baseKey = keyBytes(request.cct, request.ccm, request.gain, request.look,
+                        request.tone, request.colour, params, request.lens);
+                awbPt = nativeSolveAwbPreview(baseKey, request.awbSamples.windows, request.aecFrameInfo);
+                if (awbPt != null && awbPt.length == 2) {
+                    awbPt = awbSmoother.add(awbPt[0], awbPt[1], request.awbSamples.atMs);
+                    TreeMap<String, Float> solved = new TreeMap<>(params);
+                    solved.put("awb_x", (float) awbPt[0]);
+                    solved.put("awb_y", (float) awbPt[1]);
+                    params = solved;
+                } else {
+                    awbPt = null;
+                }
+            }
         } else {
             awbSmoother.reset();
-            nativeSetPreviewAwb(-1, -1);
-            publishedAwbKey = null;
         }
-        long reloadStart = System.nanoTime();
-        reload(dir);
-        if (dir != null) Log.i(TAG, "preview reload " + (System.nanoTime() - reloadStart) / 1000000 + " ms");
+
+        byte[] finalKey = keyBytes(request.cct, request.ccm, request.gain, request.look,
+                request.tone, request.colour, params, request.lens);
+        if (!PREVIEW.accepts(request.stamp)) return;
+        PreviewTable table = PREVIEW.value();
+        LoadedTable host = loaded;
+        boolean comparable = table != null && host != null && request.stamp.equals(table.frame.stamp)
+                && request.stamp.equals(host.stamp) && table.dir.equals(host.dir)
+                && request.lens.equals(table.frame.lens) && (request.leicaAwb || sameSettings(table.key, finalKey));
+        if (comparable && Arrays.equals(table.key, finalKey)) return;
+        float[] nodes = nativePreviewNodes(finalKey);
+        if (comparable && withinPreviewTolerance(table.nodes, nodes)) return;
+        if (!PREVIEW.accepts(request.stamp)) return;
+        String dir = writeKeyBytes(request.cct, finalKey);
+        // Native commits slot zero last. A key or a scheduled request is not a baked table.
+        if (dir == null || !new File(dir, "LMTLut0").exists()) {
+            synchronized (MasterColor.class) {
+                if (PREVIEW.accepts(request.stamp)) clearPreview("preview table unavailable: " + request.look);
+            }
+            return;
+        }
+        String plainLook = params.containsKey("filter_base")
+                && (request.look.startsWith("log_") || request.look.equals("nikon_z8")) ? request.look : "";
+        Request strip = new Request(request.stamp, request.cct, request.ccm, request.gain, request.look,
+                request.tone, request.colour, params, request.lens, false, null, null);
+        synchronized (MasterColor.class) {
+            if (!PREVIEW.publish(request.stamp, new PreviewTable(strip, dir, plainLook, finalKey, nodes))) return;
+            if (awbPt != null) nativeSetPreviewAwb(awbPt[0], awbPt[1]);
+            else if (!request.leicaAwb) nativeSetPreviewAwb(-1, -1);
+        }
+        Log.i(TAG, "preview table " + dir + (awbPt != null ? " awb=(" + awbPt[0] + "," + awbPt[1] + ")" : ""));
+        long start = System.nanoTime();
+        reload(request.stamp, dir);
+        Log.i(TAG, "preview reload " + (System.nanoTime() - start) / 1000000 + " ms");
     }
 
-    /** Re-runs the manager's load for the master mode so a new table reaches the preview. */
-    private static void reload(String dir) throws Throwable {
-        final Object lut = manager;
-        final Object[] args = lastLoadArgs;
-        if (lut == null || args == null || !inMaster) return;
-        String wanted = enabled ? dir : null;
-        if (String.valueOf(wanted).equals(String.valueOf(loadedDir))) return;
-        Symbols symbols = Symbols.get();
-        Lut3dInvalidate.now(lut, args);
-        symbols.call("Lut3d.load", lut, args);
-        reloadedNanos = System.nanoTime();
-        // The load builds the table but the camera only hands a table to the preview when it recombines (on a change of the scene's
-        // exposure or colour temperature, or a slider): without this a still scene keeps the old look until the phone is moved.
-        if (symbols.has("Lut3d.update"))
-            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
-                try {
-                    if (inMaster) symbols.call("Lut3d.update", lut);
-                } catch (Throwable error) {
-                    Log.e(TAG, "preview update", error);
+    /** Host calls and real mode changes share the LUT lifecycle lock, in that order before the colour monitor. */
+    private static void reload(PreviewSession.Stamp stamp, String dir) throws Throwable {
+        final Symbols symbols = Symbols.get();
+        Lut3dInvalidate.lock();
+        try {
+            final Object lut = manager;
+            final Object[] args = lastLoadArgs;
+            if (lut == null || args == null || !PREVIEW.accepts(stamp)) return;
+            String wanted = enabled() ? dir : null;
+            LoadedTable current = loaded;
+            if (current == null ? wanted == null
+                    : current.stamp.equals(stamp) && java.util.Objects.equals(wanted, current.dir)) return;
+            Lut3dInvalidate.invalidateBeforeLoad(lut, args);
+            symbols.call("Lut3d.load", lut, args);
+            APPLIED.reloaded(System.nanoTime());
+            try {
+                symbols.call("Lut3d.update", lut);
+            } catch (Throwable error) {
+                synchronized (MasterColor.class) {
+                    if (loaded != null && loaded.stamp.equals(stamp)) loaded = null;
                 }
-            });
+                throw error;
+            }
+        } finally {
+            Lut3dInvalidate.unlock();
+        }
     }
 
-    // ---------------------------------------------------------------- applied
-    /**
-     * The preview draws on the camera's GL thread, which uploads a changed table as a texture (the symbol "Lut3d.upload") just before
-     * it draws the frame; the first upload after our reload is the new look reaching the screen, a frame or two before it is shown.
-     * It is logged ("preview applied") and written to files/jiege/mastercolor/applied for whatever reads it in the background.
-     */
     private static void hookApplied() {
         final Symbols symbols = Symbols.get();
         if (!symbols.has("Lut3d.upload")) {
@@ -625,92 +669,74 @@ public final class MasterColor {
             return;
         }
         XposedBridge.hookMethod(symbols.method("Lut3d.upload"), new XC_MethodHook() {
-            @Override protected void afterHookedMethod(MethodHookParam param) {
-                noteApplied();
-            }
-        });
-    }
-
-    private static void noteApplied() {
-        if (!inMaster) return;
-        final long now = System.nanoTime(), changed = changeNanos, reloaded = reloadedNanos;
-        final String dir = loadedDir;
-        appliedDir = dir;
-        if (changed == 0 || reloaded < changed || now < reloaded || changed == reportedChange) return; // not the first upload of the new look
-        reportedChange = changed;
-        final long afterChange = (now - changed) / 1000000, afterReload = (now - reloaded) / 1000000;
-        Log.i(TAG, "preview applied " + afterChange + " ms after the setting changed (" + afterReload + " ms after the reload) "
-            + (dir == null ? "stock" : new File(dir).getName()));
-        synchronized (MasterColor.class) {
-            if (appliedWriter == null) {
-                appliedWriter = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-                    Thread thread = new Thread(r, "MasterColorApplied");
-                    thread.setDaemon(true);
-                    return thread;
-                });
-            }
-        }
-        appliedWriter.execute(() -> {
-            try {
-                File tmp = new File(ROOT, "applied.tmp");
-                try (FileOutputStream out = new FileOutputStream(tmp)) {
-                    out.write((System.currentTimeMillis() + " " + afterChange + " " + (dir == null ? "stock" : new File(dir).getName()) + "\n")
-                        .getBytes(StandardCharsets.US_ASCII));
-                }
-                tmp.renameTo(new File(ROOT, "applied"));
-            } catch (Throwable error) {
-                Log.e(TAG, "applied file", error);
-            }
-        });
-    }
-
-    // ---------------------------------------------------------------- mode
-    /** Leaving master stops the preview work at once; Lut3d.load alone is not called by every mode. */
-    private static void hookModeSwitch() {
-        XposedBridge.hookMethod(Symbols.get().method("ModeSwitch.switch"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
-                String to = (String) param.args[1];
-                if (to == null || to.isEmpty()) return;
-                boolean master = MASTER_MODE.equals(to);
-                if (master == inMaster) return;
-                inMaster = master;
-                MasterPhysicalVignette.setMasterMode(master);
-                SoftLight.syncHncsGrain(master);
-                syncAwbSampler();
-                if (!master) leaveMaster();
+                LoadAttempt attempt = LOADING.get();
+                param.setObjectExtra(UPLOAD_CONTEXT, attempt == null ? loaded : attempt);
+            }
+
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (param.hasThrowable()) return;
+                Object context = param.getObjectExtra(UPLOAD_CONTEXT);
+                if (context instanceof LoadAttempt attempt) {
+                    attempt.alreadyUploaded = true;
+                } else if (context instanceof LoadedTable uploaded) {
+                    synchronized (MasterColor.class) {
+                        markUploaded(uploaded);
+                    }
+                }
             }
         });
     }
 
-    private static void leaveMaster() {
-        LeicaAwbSampler.setActive(0);
-        latestAwbSamples = null;
-        latestAwbSampleAt = 0;
-        synchronized (QUEUE) { pending = null; }
-        synchronized (MasterColor.class) {
+    private static void markUploaded(LoadedTable uploaded) {
+        if (uploaded != loaded || !PREVIEW.accepts(uploaded.stamp)) return;
+        nativeSetAppliedPlainPreviewLook(uploaded.plainLook, uploaded.uploadId);
+        APPLIED.uploaded(uploaded.dir, System.nanoTime());
+    }
+
+    /** Both mode observers enter through this gate. Its caller holds the LUT lifecycle lock. */
+    private static synchronized void changeMode(boolean master) {
+        boolean changed = PREVIEW.transition(master);
+        if (changed) {
+            WORK.clear();
+            loaded = null;
+            lastLoadArgs = null;
+            lastSource = null;
             keyIdentity = null;
             candidateCameraId = null;
             previewResultAt = 0;
+            metadataFailSince = 0;
+            APPLIED.reset();
+            nativeSetAppliedPlainPreviewLook("", 0);
+            nativeSetPreviewAwb(-1, -1);
+        }
+        MasterPhysicalVignette.setMasterMode(master);
+        SoftLight.syncMasterFilmGrain(master);
+        syncAwbSampler();
+    }
+
+    private static void enterMode(String mode) {
+        boolean master = MASTER_MODE.equals(mode);
+        Lut3dInvalidate.lock();
+        try {
+            if (master != inMaster()) changeMode(master);
+        } finally {
+            Lut3dInvalidate.unlock();
         }
     }
 
     // ---------------------------------------------------------------- preview results
-    private static void hookResults() {
-        // Android 17 hands CameraDeviceCallbacks.onResultReceived a CameraMetadataInfo (no get(Key));
-        // every result still becomes a public TotalCaptureResult, read after construction.
-        XposedBridge.hookAllConstructors(android.hardware.camera2.TotalCaptureResult.class, new XC_MethodHook() {
-            @Override protected void afterHookedMethod(MethodHookParam param) {
-                if (!inMaster || param.hasThrowable()) return;
-                Object result = param.thisObject;
-                try {
-                    syncSetting();
-                    onPreviewResult(result);
-                } catch (Throwable error) {
-                    clearPreview("preview: source metadata read failed");
-                    Log.e(TAG, "preview result", error);
-                }
+    public static void previewFrame(Object result) {
+        PreviewSession.Stamp observed = PREVIEW.stamp();
+        if (!PREVIEW.isSession(observed)) return;
+        try {
+            onPreviewResult(observed, result);
+        } catch (Throwable error) {
+            synchronized (MasterColor.class) {
+                if (PREVIEW.isSession(observed)) clearPreview("preview: source metadata read failed");
             }
-        });
+            Log.e(TAG, "preview result", error);
+        }
     }
 
     /**
@@ -812,74 +838,109 @@ public final class MasterColor {
     private static long metadataFailSince;
 
     private static synchronized void clearPreview(String reason) {
-        if (keyIdentity == null && previewDir == null) return;
+        lastSource = null;
+        if (keyIdentity == null && PREVIEW.value() == null && loaded == null && !WORK.hasPending()) return;
         Log.i(TAG, reason);
-        keyIdentity = null;
-        if (previewDir != null) {
-            previewDir = null;
-            submit(CLEAR);
-        }
+        boolean hadPreview = PREVIEW.value() != null || loaded != null;
+        invalidateChoice(false);
+        if (hadPreview && inMaster()) WORK.submit(Request.clear(PREVIEW.stamp()));
     }
 
     /** A preview result this frame could not use: within the grace period, keeps showing the last good table instead of flashing;
      * past it, clears the preview as before. Either way the caller skips this frame. */
     private static void toleratedFailure(String reason) {
-        long now = System.currentTimeMillis();
+        long now = SystemClock.elapsedRealtime();
         if (metadataFailSince == 0) metadataFailSince = now;
         if (now - metadataFailSince >= METADATA_FAIL_GRACE_MS) clearPreview(reason);
     }
 
-    private static synchronized void onPreviewResult(Object metadata) throws Exception {
-        if (!enabled || look == null) return;
+    private record Source(String camera, int cct, float[] ccm, float[] gain, String lens, byte[] aec) {}
+    private static Source lastSource;
+
+    private static synchronized void onPreviewResult(PreviewSession.Stamp observed, Object metadata) throws Exception {
+        MasterPreviewSelection active = selection;
+        if (!PREVIEW.isSession(observed) || !enabled() || active == null) return;
         String id = (String) read(metadata, CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
         if (id == null) id = (String) XposedHelpers.callMethod(metadata, "getCameraId");
         if (id == null) { toleratedFailure("preview: physical camera identity unavailable"); return; }
-        long now = System.currentTimeMillis();
-        if (keyIdentity != null && !id.equals(keyIdentity)) {
+        long now = SystemClock.elapsedRealtime();
+        boolean switching = keyIdentity != null && !id.equals(keyIdentity);
+        if (switching) {
             if (!id.equals(candidateCameraId)) { candidateCameraId = id; candidateSince = now; return; }
             if (now - candidateSince < CAMERA_SWITCH_MS) return;
         } else {
             candidateCameraId = null;
-            if (now - previewResultAt < PREVIEW_INTERVAL_MS) return;
         }
+
+        boolean sampling = sampledModel != 0;
+        boolean recent = sampling && latestAwbSampleAt != 0
+                && now - latestAwbSampleAt <= LeicaAwbSmoother.SAMPLE_MAX_AGE_MS;
+        if (!switching && !recent && now - previewResultAt < PREVIEW_INTERVAL_MS) return;
+        Integer cct = read(metadata, AWB_CCT);
+        boolean validCct = cct != null && cct >= 1500 && cct <= 20000;
+        int kelvin = validCct ? Math.max(1700, Math.min(15000, cct)) : 0;
+        // CCT changes speed up window sampling. Only Leica's solver determines the white point.
+        if (sampling && (!recent || switching || lastSource == null
+                || (validCct && Math.abs(kelvin - lastSource.cct) >= 0.02 * lastSource.cct)))
+            LeicaAwbSampler.followLight();
+        if (recent && !switching && pendingAwbSamples == null) return;
+
         previewResultAt = now;
         noteCameraEv(metadata, id);
         String lens = lens(id);
-        Integer cct = (Integer) read(metadata, AWB_CCT);
         float[] ccm = matrix((ColorSpaceTransform) read(metadata, CaptureResult.COLOR_CORRECTION_TRANSFORM));
         // The sensor-RGB styles (the Leica cameras) need the gains; the others bake without them.
         float[] gain = gains((RggbChannelVector) read(metadata, CaptureResult.COLOR_CORRECTION_GAINS));
         if (gain == null) gain = NO_GAIN;
-        if (lens == null || cct == null || cct < 1500 || cct > 20000 || ccm == null) {
+        if (lens == null || !validCct || ccm == null) {
             toleratedFailure("preview: incomplete colour metadata for camera " + id); return;
         }
         metadataFailSince = 0;
-        int keyCct = Math.max(1700, Math.min(15000, cct));
-        Map<String, Float> keyParams = previewParams();
-        boolean leicaAwb = leicaAwbModel(look, keyParams) != 0;
+        if (active.params.containsKey("filter_base")) nativeTemperature(cct);
+        lastSource = new Source(id, kelvin, ccm, gain, lens,
+                sampledModel == 0 ? null : read(metadata, AEC_FRAME_INFO));
+        requestPreview(lastSource);
+    }
+
+    private static void requestPreview(Source source) {
+        MasterPreviewSelection active = selection;
+        PreviewSession.Stamp stamp = PREVIEW.stamp();
+        if (!PREVIEW.isSession(stamp) || active == null || !enabled()) return;
+        String id = source.camera, lens = source.lens;
+        int keyCct = source.cct;
+        float[] ccm = source.ccm, gain = source.gain;
+        previewResultAt = SystemClock.elapsedRealtime();
+        Map<String, Float> keyParams = previewParams(active);
+        boolean leicaAwb = leicaAwbModel(active.id, keyParams) != 0;
         if (leicaAwb) {
-            byte[] aecFrameInfo = read(metadata, AEC_FRAME_INFO);
-            float[] samples = latestAwbSamples;
-            if (samples != null && now - latestAwbSampleAt > 2000) samples = null;
+            byte[] aecFrameInfo = source.aec;
+            AwbSample samples = pendingAwbSamples;
+            pendingAwbSamples = null;
+            if (samples != null && previewResultAt - samples.atMs > LeicaAwbSmoother.SAMPLE_MAX_AGE_MS) samples = null;
             keyIdentity = id;
-            previewKey = null;
-            submit(new Request(generation, keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens, true, samples, aecFrameInfo));
+            WORK.submit(new Request(stamp, keyCct, ccm, gain, active.id, active.tone, active.colour, keyParams, lens, true, samples, aecFrameInfo));
             return;
         }
-        byte[] key = keyBytes(keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens);
-        if (id.equals(keyIdentity) && previewKey != null && sameSettings(previewKey, key)
-            && nativePreviewDistance(previewKey, key) <= PREVIEW_DISTANCE_CODES) return;
         keyIdentity = id;
-        previewKey = key;
-        Log.i(TAG, "preview key camera=" + id + " look=" + look + " cct=" + keyCct);
-        submit(new Request(generation, keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens, false, null, null));
+        WORK.submit(new Request(stamp, keyCct, ccm, gain, active.id, active.tone, active.colour, keyParams, lens, false, null, null));
+    }
+
+    // The old sorted 99th percentile is within tolerance iff at most N - 1 - floor(.99 N)
+    // values exceed the threshold. The reference nodes belong to the loaded table.
+    private static boolean withinPreviewTolerance(float[] reference, float[] candidate) {
+        if (reference == null || candidate == null || reference.length != candidate.length) return false;
+        int allowed = reference.length - 1 - (int) (0.99 * reference.length);
+        for (int i = 0; i < reference.length; ++i) {
+            if (Math.abs(reference[i] - candidate[i]) * 1023f > PREVIEW_DISTANCE_CODES && --allowed < 0)
+                return false;
+        }
+        return true;
     }
 
     /** The style settings of a preview key: the selection's, and "exact" = 0 while a film's exact lattice is still being built. */
-    private static Map<String, Float> previewParams() {
-        Map<String, Float> params = styleParams;
-        String id = look;
-        if (exactReady || id == null || !id.startsWith("film_")) return params;
+    private static Map<String, Float> previewParams(MasterPreviewSelection active) {
+        Map<String, Float> params = active.params;
+        if (exactReady || !active.id.startsWith("film_")) return params;
         TreeMap<String, Float> out = new TreeMap<>(params);
         out.put("exact", 0f);
         return out;
@@ -891,8 +952,7 @@ public final class MasterColor {
         return true;
     }
 
-    /** The distance between two keys' tables in 10-bit codes (see PREVIEW_DISTANCE_CODES); huge when a key is unreadable. */
-    private static native double nativePreviewDistance(byte[] a, byte[] b);
+    private static native float[] nativePreviewNodes(byte[] key);
 
     /** The frame's AWB gains on the sensor RGB (R, G, B; G = 1, the mean of the two greens); null when unusable. */
     private static float[] gains(RggbChannelVector v) {
@@ -929,7 +989,7 @@ public final class MasterColor {
         return buffer.array();
     }
 
-    private static String writeKeyBytes(int cct, byte[] bytes) {
+    private static synchronized String writeKeyBytes(int cct, byte[] bytes) {
         long hash = 1469598103934665603L;
         for (byte b : bytes) hash = (hash ^ (b & 0xff)) * 1099511628211L;
         String dir = LIVE + String.format(Locale.ROOT, "p%05d_%016x", cct, hash);

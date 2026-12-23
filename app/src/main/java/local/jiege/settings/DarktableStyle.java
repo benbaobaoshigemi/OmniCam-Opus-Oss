@@ -20,7 +20,7 @@ final class DarktableStyle extends MasterStyle {
     };
 
     DarktableStyle() {
-        super(7, "Darktable", "darktable 色调映射");
+        super(MasterStyles.STYLE_DARKTABLE, "Darktable", "darktable 色调映射");
     }
 
     @Override public Choice[] choices() {

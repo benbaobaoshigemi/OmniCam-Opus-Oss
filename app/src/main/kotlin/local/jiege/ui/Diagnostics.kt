@@ -130,8 +130,7 @@ internal class InjectionState(
             } catch (_: Exception) {
             }
             return try {
-                Os.stat("/odm/etc/camera/meishe_lut/polaroid_sdr.mslut").st_size > 0L &&
-                    Os.stat("/odm/lib64/libBasicTonePhotoX10.so").st_size > 0L
+                Os.stat("/odm/etc/camera/meishe_lut/polaroid_sdr.mslut").st_size > 0L
             } catch (_: Exception) {
                 false
             }

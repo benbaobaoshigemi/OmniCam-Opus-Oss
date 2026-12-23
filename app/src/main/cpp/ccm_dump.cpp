@@ -1,6 +1,6 @@
 #include "capture_dump.h"
 #include "cl_api.h"
-#include "film_proproc.h"
+#include "capture_proproc.h"
 #include "ccm_dump_source.h"
 
 #include <android/log.h>
@@ -190,7 +190,7 @@ int runKernelDispatch(RunKernel orig, void *engine, const char *source, const st
         captureRawKernel(engine, args, dim, offset, global);
     if (captureDumpCcm() && (name.rfind("proproc_rgb_p010_u16_c1_buf", 0) == 0 || name.rfind("proproc3F_rgb_p010_u16_c1_buf", 0) == 0))
         capture(engine, args, dim, offset, global, local, name);
-    if (filmProProcOwns(name) && filmProProcRun(engine, name, args, dim, offset, global, local, sync)) return 0;
+    if (ownsCaptureProProcKernel(name) && runCaptureProProc(engine, name, args, dim, offset, global, local, sync)) return 0;
     return orig(engine, source, name, args, dim, offset, global, local, sync);
 }
 

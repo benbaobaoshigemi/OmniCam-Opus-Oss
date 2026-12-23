@@ -319,10 +319,12 @@ LatticePtr memoryFind(const LatticeList &list, const Selection &selection) {
     return nullptr;
 }
 
-void memoryPut(LatticeList &list, const Selection &selection, const LatticePtr &lattice, size_t keep) {
+LatticePtr rememberLattice(LatticeList &list, const Selection &selection, const LatticePtr &lattice, size_t keep) {
     std::lock_guard<std::mutex> lock(memoryMutex);
+    for (const auto &entry : list) if (entry.first == selection) return entry.second;
     if (list.size() >= keep) list.erase(list.begin());
     list.emplace_back(selection, lattice);
+    return lattice;
 }
 
 // The exact lattice if it is in memory or on disk. Never builds and never waits for a build.
@@ -331,8 +333,7 @@ LatticePtr exactIfReady(const Selection &selection, const std::shared_ptr<const 
     const auto start = std::chrono::steady_clock::now();
     if (auto lattice = readCache(selectionHash(selection, data->digest))) {
         note("%s: lattice from disk in %.0f ms", selection.film.c_str(), msSince(start));
-        memoryPut(memory, selection, lattice, kKeepExactInMemory);
-        return lattice;
+        return rememberLattice(memory, selection, lattice, kKeepExactInMemory);
     }
     return nullptr;
 }
@@ -348,8 +349,7 @@ LatticePtr latticeFor(const Selection &selection, const std::shared_ptr<const fo
     if (!lattice) return nullptr;
     note("%s: lattice built in %.0f ms", selection.film.c_str(), msSince(start));
     writeCache(selectionHash(selection, data->digest), *lattice);
-    memoryPut(memory, selection, lattice, kKeepExactInMemory);
-    return lattice;
+    return rememberLattice(memory, selection, lattice, kKeepExactInMemory);
 }
 
 // A coarse lattice, quick to build, in memory only: what the preview shows until the exact one is ready.
@@ -363,8 +363,7 @@ LatticePtr coarseFor(const Selection &selection, const std::shared_ptr<const fot
     auto lattice = buildLattice(data, selection.options, false, kCoarse);
     if (!lattice) return nullptr;
     note("%s: coarse lattice built in %.0f ms", selection.film.c_str(), msSince(start));
-    memoryPut(coarse, selection, lattice, kKeepCoarseInMemory);
-    return lattice;
+    return rememberLattice(coarse, selection, lattice, kKeepCoarseInMemory);
 }
 
 class FilmRenderer : public Renderer {

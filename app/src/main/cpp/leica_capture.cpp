@@ -97,6 +97,7 @@ struct Program {
 // One capture's ProProc pass: the CCM and AWB gains that made the frame's LMT input, its ISP gain and lux flag, and, when the look asks
 // for a camera's firmware AWB, that camera's windows of the source (RGB triples, normalised to the sensor clip).
 struct Pass {
+    int64_t shotId, timestamp;
     std::array<float, 9> ccm;
     std::array<float, 3> gain;
     float ispGain;
@@ -107,12 +108,9 @@ struct Pass {
 
 std::mutex mutex;
 std::unordered_map<void *, std::unique_ptr<Program>> programs;
-bool programFailed = false;
-void *lastDst = nullptr;
+std::unordered_map<void *, std::chrono::steady_clock::time_point> programRetryAfter;
 std::vector<Pass> passes;   // newest last
 constexpr size_t kPasses = 12;
-// The CCM grid of the ISP: a capture's metadata CCM can be one step off the CCM its ProProc pass applied (another frame of the burst).
-constexpr float kCcmStep = 1.0f / 128.0f;
 
 std::unique_ptr<Program> build(const clapi::Api &api, void *context, void *queue) {
     void *device = nullptr;
@@ -274,7 +272,8 @@ bool solve(int model, const leicawb::Profile &src, const float *windows, const m
         const double k = mastercolor::leicaExposure(key, mastercolor::kM9BaselineEv);
         const leicawb::M9Result r = leicawb::m9Auto(src, m9.profile, m9.awb, windows, windows + size_t(kM9Windows) * 3, scene, k, bvQ8, true,
                                                     leicawb::kM9ReferenceBody, 0, hsmRounds);
-        white = m9.profile.whiteOfNeutral({1.0 / r.gain[0], 1.0 / r.gain[1], 1.0 / r.gain[2]}), x = r.x, y = r.y;
+        if (!preview) white = m9.profile.whiteOfNeutral({1.0 / r.gain[0], 1.0 / r.gain[1], 1.0 / r.gain[2]});
+        x = r.x, y = r.y;
         return true;
     }
     if (model == kM240) {
@@ -283,7 +282,8 @@ bool solve(int model, const leicawb::Profile &src, const float *windows, const m
         const double k = mastercolor::leicaExposure(key, mastercolor::kM240BaselineEv);
         const leicawb::M240AwbResult r = leicawb::m240Auto(src, m240.profile, m240.awb, windows, scene, k, bvQ8, hsmRounds);
         if (r.gains[0] <= 0 || r.gains[2] <= 0) return false;
-        white = m240.profile.whiteOfNeutral(r.neutral), x = r.x, y = r.y;
+        if (!preview) white = m240.profile.whiteOfNeutral(r.neutral);
+        x = r.x, y = r.y;
         return true;
     }
     if (model == kM10r) {
@@ -317,29 +317,34 @@ void leicaCaptureProProc(void *engine, const CaptureKernelArgs &builder, const s
     using namespace clapi;
     const Arg *args = builder.begin;
     if (builder.end - builder.begin != 43 || !global) return;
-    // Once per frame: its first tile (or a new destination).
-    void *dst = scalar<void *>(args[28]);
-    const int firstRow = int(offset ? offset[1] : 0) + scalar<int>(args[29]);
+    (void)offset;
     std::lock_guard<std::mutex> lock(mutex);
-    if (dst == lastDst && firstRow != 0) return;
-    lastDst = dst;
-    std::string look;
-    float toneWeight = 1, colourWeight = 1;
-    mastercolor::Params params;
-    if (!masterColorLook(look, toneWeight, colourWeight, params)) return;
+    const auto capture = masterColorProProcCapture();
+    if (!capture || capture->shotId <= 0 || capture->timestamp <= 0 || capture->look == "oppo") return;
+    const int requestedModel = leicaAwbModel(capture->look, capture->params);
+    auto existing = passes.begin();
+    for (; existing != passes.end(); ++existing)
+        if (existing->shotId == capture->shotId && existing->timestamp == capture->timestamp && existing->model == requestedModel) break;
+    if (existing != passes.end() && (!requestedModel || !existing->windows.empty())) return;
     const auto start = std::chrono::steady_clock::now();
 
     Api api(engine);
     void *queue = field<void *>(engine, 0x50);
     Pass pass{};
+    pass.shotId = capture->shotId;
+    pass.timestamp = capture->timestamp;
     if (!clOk(api.read(queue, scalar<void *>(args[17]), 1, 0, sizeof(float) * 9, pass.ccm.data(), 0, nullptr, nullptr), "leica read CCM")) return;
     // The gains ProProc applies to this source (redGain, 1, blueGain): the frame's white balance on the sensor RGB.
     pass.gain = {scalar<float>(args[12]), 1.0f, scalar<float>(args[13])};
     pass.ispGain = scalar<float>(args[15]);
     pass.luxBlend = scalar<int>(args[16]) > 280;
-    pass.model = leicaAwbModel(look, params);
+    pass.model = requestedModel;
     pass.width = int(global[0]), pass.height = scalar<int>(args[30]);
     auto store = [&]() {
+        if (existing != passes.end()) {
+            *existing = std::move(pass);
+            return;
+        }
         if (passes.size() >= kPasses) passes.erase(passes.begin());
         passes.push_back(std::move(pass));
     };
@@ -350,7 +355,12 @@ void leicaCaptureProProc(void *engine, const CaptureKernelArgs &builder, const s
 
     // The camera's windows of the source, sampled as ProProc samples it, on the output frame (ProProc's destination, sensor orientation).
     void *context = nullptr;
-    if (programFailed || !clOk(api.queueInfo(queue, 0x1090, sizeof(context), &context, nullptr), "leica queue context")) {
+    if (!clOk(api.queueInfo(queue, 0x1090, sizeof(context), &context, nullptr), "leica queue context")) {
+        store();
+        return;
+    }
+    auto failure = programRetryAfter.find(context);
+    if (failure != programRetryAfter.end() && std::chrono::steady_clock::now() < failure->second) {
         store();
         return;
     }
@@ -359,7 +369,8 @@ void leicaCaptureProProc(void *engine, const CaptureKernelArgs &builder, const s
         program = build(api, context, queue);
         if (!program) {
             programs.erase(context);
-            programFailed = true;
+            if (programRetryAfter.size() >= 16) programRetryAfter.clear();
+            programRetryAfter.insert_or_assign(context, std::chrono::steady_clock::now() + std::chrono::seconds(1));
             store();
             return;
         }
@@ -427,18 +438,28 @@ double aecFrameBv(const uint8_t *info, size_t size) {
     return std::isfinite(bv) ? double(bv) : NAN;
 }
 
-bool leicaCaptureFrame(const mastercolor::Key &frameKey, double bv, LeicaFrame &out) {
+bool leicaCaptureFrame(int64_t shotId, int64_t timestamp, const mastercolor::Key &frameKey, double bv, LeicaFrame &out) {
     Pass pass;
     {
         std::lock_guard<std::mutex> lock(mutex);
-        const Pass *found = nullptr;
-        for (size_t i = passes.size(); i-- > 0 && !found;) {
-            bool near = true;
-            for (int c = 0; c < 9 && near; c++) near = std::fabs(passes[i].ccm[c] - frameKey.ccm[c]) <= kCcmStep * 1.01f;
-            if (near) found = &passes[i];
+        const int model = leicaAwbModel(frameKey.look, frameKey.params);
+        const Pass *matchingExposure = nullptr;
+        const Pass *onlyPassForShot = nullptr;
+        bool multipleExposures = false;
+        for (const Pass &candidate : passes) {
+            if (candidate.shotId != shotId || candidate.model != model) continue;
+            if (candidate.timestamp == timestamp) {
+                matchingExposure = &candidate;
+                break;
+            }
+            multipleExposures |= onlyPassForShot != nullptr;
+            onlyPassForShot = &candidate;
         }
-        if (!found) return false;
-        pass = *found;
+        // HybridRaw can change the reference timestamp. Reuse ProProc's
+        // result only if this original shutter has exactly one eligible input.
+        if (!matchingExposure && !multipleExposures) matchingExposure = onlyPassForShot;
+        if (!matchingExposure) return false;
+        pass = *matchingExposure;
     }
     out.ccm = pass.ccm;
     out.gain = pass.gain;
@@ -506,9 +527,8 @@ bool leicaPreviewAwb(const mastercolor::Key &key, const float *samples, size_t c
     const double scale = 0.18 / greyY;
     std::vector<float> cam(windows * 3);
     for (size_t w = 0; w < windows; w++) {
-        const double code[3] = {samples[3 * w], samples[3 * w + 1], samples[3 * w + 2]};
         double lin[3];
-        if (!mastercolor::decodePreviewCode(code, lin)) return false;
+        mastercolor::decodePreviewCode(samples + 3 * w, lin);
         const auto bal = mastercolor::detail::xform(invCcm, {lin[0], lin[1], lin[2]});
         for (int c = 0; c < 3; c++) cam[3 * w + size_t(c)] = float(std::max(bal[size_t(c)] * ns[size_t(c)] * scale, 0.0));
     }

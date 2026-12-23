@@ -7,7 +7,7 @@ import java.util.Locale;
 
 /**
  * Converts a Rec.709 look LUT (.cube, any 3D size) into the camera's master filter LUT format
- * (.MS-LUT: 176-byte header + 32^3 RGB u8, R fastest). Plain Java so it runs in the settings app
+ * (.MS-LUT: 308-byte header + 65^3 RGB u8, B fastest). Plain Java so it runs in the settings app
  * and offline; a port of _verification_scripts/bake_rec709_to_serenity_mslut.py (lut_eotf srgb,
  * gamut css4), which baked the module's LUTs.
  *
@@ -16,8 +16,8 @@ import java.util.Locale;
  * run through the look (trilinear, in Rec.709 sRGB encoding), and taken back Rec.709 -> P3.
  */
 public final class Rec709LutBaker {
-    public static final int N = 32;
-    public static final int HEADER_SIZE = 176;
+    public static final int N = 65;
+    public static final int HEADER_SIZE = 48 + N * Float.BYTES;
     public static final int PAYLOAD = N * N * N * 3;
     public static final int TOTAL = HEADER_SIZE + PAYLOAD;
 
@@ -130,7 +130,7 @@ public final class Rec709LutBaker {
         System.arraycopy(header, 0, out, 0, HEADER_SIZE);
         double[] p3 = new double[3];
         int index = 0;
-        for (int b = 0; b < N; b++) for (int g = 0; g < N; g++) for (int r = 0; r < N; r++) {
+        for (int r = 0; r < N; r++) for (int g = 0; g < N; g++) for (int b = 0; b < N; b++) {
             p3[0] = r / (double) (N - 1);
             p3[1] = g / (double) (N - 1);
             p3[2] = b / (double) (N - 1);

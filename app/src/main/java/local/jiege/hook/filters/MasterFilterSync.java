@@ -15,13 +15,17 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import local.jiege.catalog.MasterLookCatalog;
 import local.jiege.hook.common.Diagnostics;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Settings;
+import local.jiege.hook.mastercolor.MasterColor;
 import local.jiege.settings.MasterFilterContract;
 import local.jiege.settings.MasterFilterStore;
 import local.jiege.settings.ModuleSettings;
+import local.jiege.settings.NikonRecipes;
 
 /**
  * Camera side of the master filter configuration (settings app: MasterFilterStore).
@@ -35,7 +39,7 @@ import local.jiege.settings.ModuleSettings;
  * native path remap serves reads of /odm/etc/camera/meishe_lut/<id>). Imported filters the user
  * deleted since the last sync are queued for MasterPresetListSync, which deletes their presets.
  *
- * The camera's master list goes the other way through MasterFilterProvider; that only works
+ * The camera's master list goes the other way through MasterFilterConfigurationProvider; that only works
  * while the settings app runs, and only names stock filters in the settings app.
  *
  * Without the settings data (LSPosed preferences unavailable) the defaults apply.
@@ -46,7 +50,22 @@ public final class MasterFilterSync {
     private static final String LUT_DIR = "jiege/lut";
     private static final String KNOWN_IMPORTS = "jiege/imported_ids.txt";
 
-    private static boolean loaded;
+    // null before SDK initialisation. Native camera filters use a null pages value.
+    // Only the main thread changes an installed catalogue after initialisation.
+    record Catalog(MasterLookCatalog pages, boolean bound) {
+        boolean matches(Map<String, ?> snapshot) {
+            if (!MasterLookCatalog.usesFilterBase(snapshot)) return pages == null;
+            long revision = snapshot.get(MasterFilterContract.REVISION) instanceof Long r ? r : 0L;
+            return pages != null && pages.getRevision() == revision
+                    && pages.getEngine() == (Integer) snapshot.get(ModuleSettings.MASTER_LOOK);
+        }
+    }
+    private static volatile Catalog catalog;
+
+    public static MasterLookCatalog engine() {
+        Catalog current = catalog;
+        return current == null ? null : current.pages;
+    }
     /** Modification stamp of the configuration this process loaded. */
     private static String loadedStamp;
     private static final Set<String> removedImports = new LinkedHashSet<>();
@@ -55,10 +74,9 @@ public final class MasterFilterSync {
 
     /** Loads the configuration once; later calls return at once. */
     public static synchronized void load(Context hint) {
-        if (loaded) return;
+        if (catalog != null) return;
         Context context = context(hint);
         if (context == null) return;  // retried on the next call
-        loaded = true;
         MasterConfig config = MasterConfig.empty();
         File settings = settingsDir();
         loadedStamp = stamp(settings);
@@ -70,8 +88,15 @@ public final class MasterFilterSync {
         } catch (Throwable error) {
             Log.e(TAG, "configuration unreadable, using defaults", error);
         }
-        FilterCore.configure(config, Settings.get(ModuleSettings.NORMAL_FOLLOWS_MASTER));
-        trackImports(context, config);
+        Map<String, ?> snapshot = Settings.snapshot();
+        MasterLookCatalog initial = Settings.nativeFilters(snapshot);
+        installRecipes(initial);
+        FilterCore.configure(config, Settings.get(ModuleSettings.NORMAL_FOLLOWS_MASTER),
+            initial == null ? java.util.Collections.emptyList() : initial.getFilters());
+        // The SDK can initialise before the app has a filter list for capture requests.
+        catalog = new Catalog(initial, initial == null);
+        if (initial == null) MasterColor.applySelection(snapshot, false, false);
+        trackImports(context, config, settings);
         final MasterConfig synced = config;
         new Thread(() -> syncLuts(context, settings, synced), "JiegeLutSync").start();
         Log.i(TAG, "configuration: " + config.order.size() + " ordered, " + config.visible.size()
@@ -84,8 +109,40 @@ public final class MasterFilterSync {
      * (ColorOS often keeps the camera process when it is swiped away).
      */
     public static synchronized boolean changedSinceLoad() {
-        return loaded && (!stamp(settingsDir()).equals(loadedStamp)
+        return catalog != null && (!stamp(settingsDir()).equals(loadedStamp)
             || Settings.get(ModuleSettings.NORMAL_FOLLOWS_MASTER) != FilterCore.mirrorsMaster());
+    }
+
+    private static void installRecipes(MasterLookCatalog pages) {
+        MasterColor.installFilters(pages, pages == null ? 0 : Settings.page(pages));
+    }
+
+    /** Read and commit under one lock so a delayed frame cannot publish a pre-switch snapshot. */
+    public static synchronized boolean applySelection(boolean strip) {
+        Map<String, ?> snapshot = Settings.snapshot();
+        if (catalog == null ? MasterLookCatalog.usesFilterBase(snapshot)
+                            : !catalog.bound || !catalog.matches(snapshot)) {
+            MasterColor.endSelection();
+            return false;
+        }
+        MasterColor.applySelection(snapshot, engine() != null, strip);
+        return true;
+    }
+
+    static Catalog catalog() { return catalog; }
+
+    static synchronized void installCatalog(MasterLookCatalog pages, FilterCore.ProposedCatalog proposed) {
+        MasterColor.endSelection();
+        installRecipes(pages);
+        FilterCore.publishEngineCatalog(proposed);
+        catalog = new Catalog(pages, false);
+    }
+
+    static synchronized void bindCatalog(Catalog expected, List<String> types) {
+        if (catalog != expected || expected.bound) return;
+        if (expected.pages != null && !types.contains(Settings.selectedFilter(expected.pages))) return;
+        catalog = new Catalog(expected.pages, true);
+        applySelection(false);
     }
 
     private static String stamp(File settings) {
@@ -179,18 +236,29 @@ public final class MasterFilterSync {
         return application;
     }
 
-    private static void trackImports(Context context, MasterConfig config) {
+    private static void trackImports(Context context, MasterConfig config, File settings) {
         File known = new File(context.getFilesDir(), KNOWN_IMPORTS);
         Set<String> current = new LinkedHashSet<>();
         for (MasterConfig.Imported item : config.imported) current.add(item.id);
         try {
+            if (settings == null) return;
+            for (int id : new NikonRecipes(settings).items().keySet()) current.add(NikonRecipes.filterId(id));
             Set<String> previous = new HashSet<>();
             if (known.isFile()) {
                 for (String line : new String(Files.readAllBytes(known.toPath()), StandardCharsets.UTF_8).split("\n")) {
                     if (!line.trim().isEmpty()) previous.add(line.trim());
                 }
             }
-            for (String id : previous) if (!current.contains(id)) removedImports.add(id);
+            for (String id : previous) {
+                if (current.contains(id)) continue;
+                removedImports.add(id);
+                int recipe = NikonRecipes.importId(id);
+                if (recipe > 0) {
+                    File root = new File(context.getFilesDir(), "jiege/mastercolor");
+                    new File(root, "filters/" + id).delete();
+                    new File(root, "user/" + NikonRecipes.PREFIX + recipe).delete();
+                }
+            }
             known.getParentFile().mkdirs();
             Files.write(known.toPath(), String.join("\n", current).getBytes(StandardCharsets.UTF_8));
             if (!removedImports.isEmpty()) Log.i(TAG, "imports removed: " + removedImports);
